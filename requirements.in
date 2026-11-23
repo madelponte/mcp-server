@@ -1,22 +1,18 @@
 # ---------------------------------------------------------------------------
-# Python 3.15 source-build workaround (last checked 2026-11-17 against PyPI)
+# Python 3.15 source-build workaround (last checked 2026-11-22 against PyPI)
 #
-# The image runs on Python 3.15. Two dependencies still publish no cp315
-# wheels, so the Dockerfile's builder stage uses the full (non-slim)
-# python:3.15 image, which has a C toolchain, and compiles them from sdist.
+# The image runs on Python 3.15. One dependency still publishes no cp315
+# wheel, so the Dockerfile's builder stage uses the full (non-slim)
+# python:3.15 image, which has a C toolchain, and compiles it from sdist.
 # The runtime stage is still python:3.15-slim; only the built venv is copied.
 # Re-check on each re-lock and delete an entry once its wheels ship:
 #
-#   PyYAML 6.0.3     No cp315 wheel (3.15 wheel builds merged upstream,
-#                    awaiting a release). Built with PYYAML_FORCE_LIBYAML=0
-#                    because the slim runtime has no libyaml; the config loader
-#                    uses the pure-Python SafeLoader anyway.
 #   zstandard 0.25.0 No cp315 wheel (open 3.15 wheel/support PRs upstream).
 #
-# Once BOTH ship cp315 wheels the workaround is no longer needed: switch the
-# Dockerfile builder back to `python:${PYTHON_VERSION}-slim`, drop
-# PYYAML_FORCE_LIBYAML, and delete this note. (CI is unaffected either way:
-# GitHub runners have a compiler.)
+# (PyYAML 6.0.4 shipped cp315 wheels and cleared its entry.) Once zstandard
+# ships cp315 wheels the workaround is no longer needed: switch the Dockerfile
+# builder back to `python:${PYTHON_VERSION}-slim` and delete this note. (CI is
+# unaffected either way: GitHub runners have a compiler.)
 # ---------------------------------------------------------------------------
 
 # MCP server framework (FastMCP v4 + streamable-http transport).
@@ -31,7 +27,7 @@ uvicorn>=0.54.0
 # startup. Explicit dependency on PyYAML: it currently arrives transitively via
 # fastmcp, and an unpinned accidental removal would break startup.
 pydantic>=2.13.5
-PyYAML>=6.0.3
+PyYAML>=6.0.4
 
 # Shared HTTP / async
 httpx>=0.28.1
