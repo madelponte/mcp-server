@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# Python 3.15 source-build workaround (last checked 2026-11-29 against PyPI)
+# Python 3.15 source-build workaround (last checked 2026-12-03 against PyPI)
 #
 # The image runs on Python 3.15. One dependency still publishes no cp315
 # wheel, so the Dockerfile's builder stage uses the full (non-slim)
@@ -9,12 +9,8 @@
 #
 #   zstandard 0.25.0 No cp315 wheel (open 3.15 wheel/support PRs upstream).
 #
-# Separately, lxml is held at <6.2 (below): 6.2.1 (released 2026-11-29) shipped
-# no cp315 wheels, and building it needs libxml2/libxslt headers that neither
-# image has. 6.1.3 has cp315 wheels. Remove the cap once a 6.2.x release ships
-# cp315 wheels.
-#
-# (PyYAML 6.0.4 shipped cp315 wheels and cleared its entry.) Once zstandard
+# (PyYAML 6.0.4 and lxml 6.2.1 — whose cp315 wheels were uploaded 2026-11-30,
+# lifting the temporary <6.2 cap — have cleared their entries.) Once zstandard
 # ships cp315 wheels the workaround is no longer needed: switch the Dockerfile
 # builder back to `python:${PYTHON_VERSION}-slim` and delete this note. (CI is
 # unaffected either way: GitHub runners have a compiler.)
@@ -48,8 +44,7 @@ zstandard>=0.25.0
 
 # Agentic Web Search
 beautifulsoup4>=4.15.0
-# <6.2: temporary cap, see the Python 3.15 note at the top of this file.
-lxml>=6.1.3,<6.2
+lxml>=6.2.1
 markdownify>=1.2.3
 # Timeout-capable regex engine for model-supplied fetch_page query patterns.
 regex>=2026.9.29
