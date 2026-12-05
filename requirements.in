@@ -1,21 +1,3 @@
-# ---------------------------------------------------------------------------
-# Python 3.15 source-build workaround (last checked 2026-12-03 against PyPI)
-#
-# The image runs on Python 3.15. One dependency still publishes no cp315
-# wheel, so the Dockerfile's builder stage uses the full (non-slim)
-# python:3.15 image, which has a C toolchain, and compiles it from sdist.
-# The runtime stage is still python:3.15-slim; only the built venv is copied.
-# Re-check on each re-lock and delete an entry once its wheels ship:
-#
-#   zstandard 0.25.0 No cp315 wheel (open 3.15 wheel/support PRs upstream).
-#
-# (PyYAML 6.0.4 and lxml 6.2.1 — whose cp315 wheels were uploaded 2026-11-30,
-# lifting the temporary <6.2 cap — have cleared their entries.) Once zstandard
-# ships cp315 wheels the workaround is no longer needed: switch the Dockerfile
-# builder back to `python:${PYTHON_VERSION}-slim` and delete this note. (CI is
-# unaffected either way: GitHub runners have a compiler.)
-# ---------------------------------------------------------------------------
-
 # MCP server framework (FastMCP v4 + streamable-http transport).
 # fastmcp depends on the `mcp` SDK, so it is pulled in transitively. 4.1.0 is
 # the first release that declares Python 3.15 support.
@@ -40,7 +22,8 @@ anyio>=4.15.1
 # advertising the full set real browsers send makes a direct fetch look less like
 # a bot, so fewer pages fall through to the FlareSolverr/Firecrawl fallbacks.
 brotli>=1.2.1
-zstandard>=0.25.0
+# 0.26.0 is the first release with cp315 wheels (the image runs on Python 3.15).
+zstandard>=0.26.0
 
 # Agentic Web Search
 beautifulsoup4>=4.15.0

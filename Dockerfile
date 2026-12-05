@@ -2,12 +2,7 @@
 # venv built here is copied into the runtime stage.
 ARG PYTHON_VERSION=3.15
 
-# TEMPORARY: the builder uses the full (non-slim) image because it has a C
-# toolchain. zstandard 0.25.0 publishes no cp315 wheel, so on 3.15 it is
-# compiled from its sdist here. Once it ships cp315 wheels (see the note at
-# the top of requirements.in), switch back to `python:${PYTHON_VERSION}-slim`.
-# The runtime stage stays slim either way; only the venv is copied across.
-FROM python:${PYTHON_VERSION} AS builder
+FROM python:${PYTHON_VERSION}-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /bin/uv
 
