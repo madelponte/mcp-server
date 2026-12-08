@@ -843,3 +843,192 @@ def test_capacity_limiter_reuses_until_total_changes():
     third = web_fetch._capacity_limiter("direct", 3)
     assert third is not first
     assert third.total_tokens == 3
+
+
+# --------------------------- bounded decompression (#4) ---------------------------
+
+class _AsyncRawStream(httpx.AsyncByteStream):
+    """Stream raw wire bytes through httpx without eager Response.__init__ decoding."""
+
+    def __init__(self, data: bytes, chunk_size: int = 65536) -> None:
+        self._data = data
+        self._chunk_size = chunk_size
+
+    async def __aiter__(self):
+        for i in range(0, len(self._data), self._chunk_size):
+            yield self._data[i : i + self._chunk_size]
+
+
+class _SyncRawStream(httpx.SyncByteStream):
+    def __init__(self, data: bytes, chunk_size: int = 65536) -> None:
+        self._data = data
+        self._chunk_size = chunk_size
+
+    def __iter__(self):
+        for i in range(0, len(self._data), self._chunk_size):
+            yield self._data[i : i + self._chunk_size]
+
+
+@pytest.mark.parametrize("kind", ["gzip_multi", "deflate_zlib", "deflate_raw", "br", "zstd_multi"])
+def test_httpx_fetch_decodes_all_supported_content_encodings(patch_httpx, kind):
+    import gzip
+    import zlib
+    import brotli
+    import zstandard
+
+    payload = b"hello bounded decompression world! " * 10
+    if kind == "gzip_multi":
+        enc = "gzip"
+        compressed = gzip.compress(b"hello ") + gzip.compress(b"world!")
+        want = b"hello world!"
+    elif kind == "deflate_zlib":
+        enc = "deflate"
+        compressed = zlib.compress(payload)
+        want = payload
+    elif kind == "deflate_raw":
+        enc = "deflate"
+        raw_deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        compressed = raw_deflate.compress(payload) + raw_deflate.flush()
+        want = payload
+    elif kind == "br":
+        enc = "br"
+        compressed = brotli.compress(payload)
+        want = payload
+    else:
+        enc = "zstd"
+        compressed = (
+            zstandard.ZstdCompressor().compress(b"hello ")
+            + zstandard.ZstdCompressor().compress(b"world!")
+        )
+        want = b"hello world!"
+
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(compressed, chunk_size=13),
+            headers={"Content-Encoding": enc, "Content-Type": "text/plain"},
+        )
+    )
+    status, _hdrs, body, _ctype = run(
+        web_fetch._httpx_fetch(
+            "https://example.com/compressed",
+            timeout=5,
+            user_agent="t",
+            verify_ssl=False,
+            max_bytes=4096,
+        )
+    )
+    assert status == 200
+    assert body == want
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "br", "zstd"])
+def test_httpx_fetch_blocks_decompression_bombs(patch_httpx, encoding):
+    """A small compressed payload expanding past max_bytes aborts incrementally."""
+    import gzip
+    import zlib
+    import brotli
+    import zstandard
+
+    raw = b"A" * (10 * 1024 * 1024)  # 10 MiB
+    if encoding == "gzip":
+        compressed = gzip.compress(raw)
+    elif encoding == "deflate":
+        compressed = zlib.compress(raw)
+    elif encoding == "br":
+        compressed = brotli.compress(raw)
+    else:
+        compressed = zstandard.ZstdCompressor().compress(raw)
+    # Sanity check: the wire payload itself is far smaller than max_bytes.
+    assert len(compressed) < 65536
+
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(compressed),
+            headers={"Content-Encoding": encoding, "Content-Type": "text/plain"},
+        )
+    )
+    with pytest.raises(DownloadTooLargeError):
+        run(
+            web_fetch._httpx_fetch(
+                "https://example.com/bomb",
+                timeout=5,
+                user_agent="t",
+                verify_ssl=False,
+                max_bytes=4096,
+            )
+        )
+
+
+def test_httpx_fetch_rejects_stacked_content_encoding(patch_httpx):
+    import gzip
+
+    doubly = gzip.compress(gzip.compress(b"nested"))
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(doubly),
+            headers={"Content-Encoding": "gzip, gzip", "Content-Type": "text/plain"},
+        )
+    )
+    with pytest.raises(httpx.DecodingError, match="stacked"):
+        run(
+            web_fetch._httpx_fetch(
+                "https://example.com/stacked",
+                timeout=5,
+                user_agent="t",
+                verify_ssl=False,
+                max_bytes=4096,
+            )
+        )
+
+
+def test_direct_resource_fetch_blocks_zstd_bomb_during_sniff(patch_httpx):
+    import zstandard
+
+    compressed = zstandard.ZstdCompressor().compress(b"A" * (10 * 1024 * 1024))
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(compressed),
+            headers={
+                "Content-Encoding": "zstd",
+                "Content-Type": "application/octet-stream",
+            },
+        )
+    )
+    with pytest.raises(DownloadTooLargeError):
+        run(
+            web_fetch._direct_resource_fetch(
+                "https://example.com/blob",
+                timeout=5,
+                user_agent="t",
+                verify_ssl=False,
+                max_bytes=4096,
+            )
+        )
+
+
+def test_tika_blocks_gzip_decompression_bomb(monkeypatch):
+    import gzip
+    from contextlib import contextmanager
+
+    compressed = gzip.compress(b"A" * (10 * 1024 * 1024))
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                stream=_SyncRawStream(compressed),
+                headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+            )
+        )
+        with httpx.Client(transport=transport) as client:
+            with client.stream(method, url, **kwargs) as resp:
+                yield resp
+
+    monkeypatch.setattr(web_fetch.httpx, "stream", stream)
+    with pytest.raises(DownloadTooLargeError):
+        web_fetch._tika_extract(b"%PDF", "http://tika:9998", max_output_bytes=4096)

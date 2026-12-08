@@ -34,7 +34,12 @@ from .cache import TTLCache
 from .serialize import to_json
 from .page_acquire import UnexpectedResourceHTMLError, acquire_page as _acquire_page
 from .web_extract import _markdown_from_soup, _plain_text_from_soup
-from .web_fetch import DownloadTooLargeError, _decode_body, _redact_backend_secrets
+from .web_fetch import (
+    DownloadTooLargeError,
+    _decode_body,
+    _iter_bounded_bytes,
+    _redact_backend_secrets,
+)
 from .web_search import (
     _BRAVE_SAFESEARCH,
     _brave_query,
@@ -535,14 +540,13 @@ async def _fetch_reddit_oauth(url: str) -> dict:
             "GET", fetch_url, headers=headers, timeout=cfg.http_timeout_seconds
         ) as response:
             chunks: list[bytes] = []
-            total = 0
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if cfg.max_download_bytes and total > cfg.max_download_bytes:
-                    raise DownloadTooLargeError(
-                        f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
-                        "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
-                    )
+            error_msg = (
+                f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
+                "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
+            )
+            async for chunk in _iter_bounded_bytes(
+                response, cfg.max_download_bytes, error_msg
+            ):
                 chunks.append(chunk)
             status = response.status_code
             ctype = response.headers.get("content-type", "application/json")
@@ -701,14 +705,13 @@ async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
                         _raise_archive_error(error, f"{detail}, ")
                     raise RuntimeError(detail)
                 chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if cfg.max_download_bytes and total > cfg.max_download_bytes:
-                        raise DownloadTooLargeError(
-                            f"Archive response exceeds the {cfg.max_download_bytes}-byte "
-                            "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
-                        )
+                error_msg = (
+                    f"Archive response exceeds the {cfg.max_download_bytes}-byte "
+                    "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
+                )
+                async for chunk in _iter_bounded_bytes(
+                    response, cfg.max_download_bytes, error_msg
+                ):
                     chunks.append(chunk)
     except httpx.RequestError as exc:
         raise RuntimeError(

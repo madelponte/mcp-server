@@ -19,22 +19,22 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
   - **Issue:** `_addr_is_blocked` only checks `if ip.is_global: return False`. In Python 3.13 `ipaddress`, `64:ff9b::169.254.169.254` / `64:ff9b::10.0.0.1` (NAT64 Well-Known Prefix `64:ff9b::/96`), `::127.0.0.1` (deprecated IPv4-compatible IPv6), `224.0.0.1`, and `ff02::1` (multicast) all have `is_global == True` while `is_reserved` or `is_multicast` is `True`.
   - **Fix:** Require `ip.is_global and not ip.is_multicast and not ip.is_reserved`, and unwrap `64:ff9b::/96` (and deprecated IPv4-compatible `::/96` non-zero/non-loopback) embedded IPv4 addresses in `_ip_of` so IPv4 allowlist/blocklist rules apply consistently.
 
-- [ ] **4. Decompression-bomb DoS bypasses `max_download_bytes`**
+- [x] **4. Decompression-bomb DoS bypasses `max_download_bytes`**
   - **Location:** `tools/web_fetch.py` (`_httpx_fetch`, `_direct_resource_fetch`, `_flaresolverr_fetch`, `_firecrawl_fetch`, `_tika_parse`)
   - **Issue:** `httpx 0.29.0`'s `GZipDecoder`, `DeflateDecoder`, `BrotliDecoder`, `ZStandardDecoder`, and `MultiDecoder` decompress each chunk with no `max_length`. A single small compressed chunk (e.g., zstd or stacked gzip) expands to hundreds of MiB/GiB in RAM *before* `aiter_bytes()` yields once and before `total > max_bytes` executes.
   - **Fix:** Stream `resp.aiter_raw()` with bounded incremental decompression (`max_length=remaining`) and reject stacked `Content-Encoding` headers.
 
-- [ ] **5. Email recipient allowlist bypass & multi-address MIME header injection**
+- [x] **5. Email recipient allowlist bypass & multi-address MIME header injection**
   - **Location:** `tools/email.py` (`_ADDR_RE`, `_recipient_allowed`, `_build_message`)
   - **Issue:** `_ADDR_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")` allows `,`, `;`, `<`, `>`, `"`, `:`, and `\x00`. With `EMAIL_ALLOWED_RECIPIENTS="corp.com"`, `"localuser,a@corp.com"` passes `_ADDR_RE` and `_recipient_allowed` (domain `"corp.com"`), counts as 1 recipient against `max_recipients`, and is parsed by `EmailMessage` into two RFC 5322 addresses in `To:`/`Cc:`/`Reply-To:`.
   - **Fix:** Forbid RFC 5322 delimiters and ASCII control chars in `_ADDR_RE` and verify via `email.utils.getaddresses([addr])` that each value parses to exactly one bare `addr-spec` equal to `addr`.
 
-- [ ] **6. Unanchored coordinate regex misparses ordinary street addresses as lat/lon**
+- [x] **6. Unanchored coordinate regex misparses ordinary street addresses as lat/lon**
   - **Location:** `tools/geocoding.py` (`_parse_coordinates`)
   - **Issue:** Line 425 runs an unanchored `re.search` for two numbers separated by space, comma, or slash before Nominatim geocoding. Examples: `"2/15 Collins St, Melbourne"` → `(2.0, 15.0)` (Republic of the Congo), `"Unit 5, 100 Broadway, New York"` → `(5.0, 100.0)` (Malaysia), `"75 001 Paris, France"` → `(75.0, 1.0)` (Arctic Ocean). Line 411 also recurses on `ll=`/`sll=` without a depth bound.
   - **Fix:** Use `re.fullmatch` for plain coordinate inputs (keeping URL-specific extractors separate) and eliminate unbounded recursion.
 
-- [ ] **7. Overpass QL string unescaping strips `re.escape` backslashes (defeats regex DoS protection & fails on newlines)**
+- [x] **7. Overpass QL string unescaping strips `re.escape` backslashes (defeats regex DoS protection & fails on newlines)**
   - **Location:** `tools/geocoding.py` (`_build_filters`)
   - **Issue:** `re.escape(...)` emits single backslashes (`\.\*`), which the Overpass QL double-quoted string parser unescapes before passing the pattern to POSIX ERE — passing raw `.*` through. Newlines (`\n`/`\r`) also aren't stripped, causing Overpass HTTP 400 syntax errors.
   - **Fix:** Strip control characters, escape only POSIX ERE metacharacters, and double-escape backslashes (`\\`) for the Overpass QL string layer.

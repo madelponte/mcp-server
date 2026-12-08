@@ -364,6 +364,35 @@ def test_reply_to_must_match_allowlist(monkeypatch, tool_fns):
     assert "reply_to" in str(exc.value).lower()
 
 
+@pytest.mark.parametrize(
+    "bad_addr",
+    [
+        "localuser,a@corp.com",
+        "evil@attacker.test,a@corp.com",
+        "foo;a@corp.com",
+        "<a@corp.com>",
+        '"a,b"@corp.com',
+        "group:a@corp.com",
+        "a(comment)@corp.com",
+        "a\x00@corp.com",
+        "a\r\n@corp.com",
+        "a@corp..com",
+        "a@.corp.com",
+        "a@corp.com.",
+    ],
+)
+def test_recipient_rejects_rfc5322_delimiters_and_allowlist_bypass(
+    monkeypatch, tool_fns, bad_addr
+):
+    monkeypatch.setattr(email_mod.cfg, "allowed_recipients", "corp.com")
+    _capture_send(monkeypatch)
+    fn = tool_fns["send_email"]
+    with pytest.raises(ToolError):
+        run(fn(recipients=[bad_addr], subject="hi", body="yo"))
+    with pytest.raises(ToolError):
+        run(fn(recipients=["ok@corp.com"], reply_to=bad_addr, subject="hi", body="yo"))
+
+
 def test_attachment_growth_after_stat_is_bounded(monkeypatch, tmp_path):
     path = tmp_path / "growing.bin"
     path.write_bytes(b"small")

@@ -18,6 +18,7 @@ import re
 import socket
 import threading
 import time
+import zlib
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Any
@@ -419,16 +420,13 @@ def _tika_parse(
             else:
                 resp.raise_for_status()
                 chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_bytes():
+                error_msg = (
+                    "Tika extraction output exceeds the configured "
+                    f"{max_output_bytes}-byte download cap."
+                )
+                for chunk in _iter_bounded_bytes_sync(resp, max_output_bytes, error_msg):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Tika extraction pass timed out.")
-                    total += len(chunk)
-                    if max_output_bytes and total > max_output_bytes:
-                        raise DownloadTooLargeError(
-                            "Tika extraction output exceeds the configured "
-                            f"{max_output_bytes}-byte download cap."
-                        )
                     chunks.append(chunk)
                 metadata = json.loads(b"".join(chunks))
                 if not isinstance(metadata, dict) or "X-TIKA:content" in metadata:
@@ -718,6 +716,236 @@ class BrowserRenderError(RuntimeError):
     """FlareSolverr returned Chromium's own navigation-error document."""
 
 
+_DECOMPRESS_CHUNK_BYTES = 65536
+
+
+def _parse_content_encodings(headers: Any) -> list[str]:
+    """Return non-identity Content-Encoding tokens from response headers."""
+    if not headers:
+        return []
+    raw = headers.get("content-encoding") or ""
+    tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    return [tok for tok in tokens if tok != "identity"]
+
+
+class _BoundedStreamDecoder:
+    """Incrementally decode one HTTP Content-Encoding under a hard output byte cap.
+
+    Unlike httpx's built-in decoders (which decompress whole incoming chunks into
+    memory before yielding from ``aiter_bytes()``), this bounds every decode step
+    so a small decompression bomb cannot exhaust RAM before ``max_bytes`` triggers.
+    """
+
+    def __init__(self, encoding: str | None, max_bytes: int, error_message: str) -> None:
+        self._encoding = encoding
+        self._max_bytes = max_bytes
+        self._error_message = error_message
+        self._total = 0
+        self._zlib: Any = None
+        self._zlib_first = True
+        self._brotli: Any = None
+        self._zstd_writer: Any = None
+        self._zstd_chunks: list[bytes] = []
+
+        if encoding in ("gzip", "x-gzip"):
+            self._zlib = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            self._zlib = zlib.decompressobj(zlib.MAX_WBITS)
+        elif encoding == "br":
+            import brotli
+
+            self._brotli = brotli.Decompressor()
+        elif encoding == "zstd":
+            import zstandard
+
+            class _Sink:
+                def write(sink_self, data: bytes) -> int:
+                    chunk = bytes(data)
+                    if chunk:
+                        self._account(len(chunk))
+                        self._zstd_chunks.append(chunk)
+                    return len(data)
+
+            write_size = (
+                min(_DECOMPRESS_CHUNK_BYTES, max(4096, max_bytes + 1))
+                if max_bytes
+                else _DECOMPRESS_CHUNK_BYTES
+            )
+            self._zstd_writer = zstandard.ZstdDecompressor().stream_writer(
+                _Sink(), write_size=write_size, closefd=False
+            )
+
+    def _account(self, n: int) -> None:
+        self._total += n
+        if self._max_bytes and self._total > self._max_bytes:
+            raise DownloadTooLargeError(self._error_message)
+
+    def _step_limit(self) -> int:
+        if not self._max_bytes:
+            return _DECOMPRESS_CHUNK_BYTES
+        return min(_DECOMPRESS_CHUNK_BYTES, self._max_bytes - self._total + 1)
+
+    def feed(self, raw: bytes) -> list[bytes]:
+        if not raw:
+            return []
+        enc = self._encoding
+        if enc is None or enc not in ("gzip", "x-gzip", "deflate", "br", "zstd"):
+            self._account(len(raw))
+            return [raw]
+
+        if self._zlib is not None:
+            multi_member = enc in ("gzip", "x-gzip")
+            out_chunks: list[bytes] = []
+            buf = raw
+            try:
+                if self._zlib_first and enc == "deflate":
+                    self._zlib_first = False
+                    limit = self._step_limit()
+                    try:
+                        out = self._zlib.decompress(buf, limit)
+                    except zlib.error:
+                        self._zlib = zlib.decompressobj(-zlib.MAX_WBITS)
+                        out = self._zlib.decompress(buf, limit)
+                    if out:
+                        self._account(len(out))
+                        out_chunks.append(out)
+                    buf = b"" if self._zlib.eof else self._zlib.unconsumed_tail
+                else:
+                    self._zlib_first = False
+                while buf:
+                    limit = self._step_limit()
+                    out = self._zlib.decompress(buf, limit)
+                    if out:
+                        self._account(len(out))
+                        out_chunks.append(out)
+                    if self._zlib.eof:
+                        if multi_member and self._zlib.unused_data:
+                            buf = self._zlib.unused_data
+                            self._zlib = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        else:
+                            buf = b""
+                    elif self._zlib.unconsumed_tail:
+                        buf = self._zlib.unconsumed_tail
+                    else:
+                        buf = b""
+            except zlib.error as exc:
+                raise httpx.DecodingError(str(exc)) from exc
+            return out_chunks
+
+        if self._brotli is not None:
+            import brotli
+
+            out_chunks = []
+            pending = raw
+            try:
+                while True:
+                    out = self._brotli.process(pending, self._step_limit())
+                    pending = b""
+                    if out:
+                        self._account(len(out))
+                        out_chunks.append(out)
+                    if self._brotli.can_accept_more_data() or not out:
+                        break
+            except brotli.error as exc:
+                raise httpx.DecodingError(str(exc)) from exc
+            return out_chunks
+
+        if self._zstd_writer is not None:
+            import zstandard
+
+            self._zstd_chunks.clear()
+            try:
+                self._zstd_writer.write(raw)
+            except zstandard.ZstdError as exc:
+                raise httpx.DecodingError(str(exc)) from exc
+            out_chunks = list(self._zstd_chunks)
+            self._zstd_chunks.clear()
+            return out_chunks
+
+        return []
+
+    def finish(self) -> list[bytes]:
+        if self._zlib is not None:
+            out_chunks: list[bytes] = []
+            try:
+                while True:
+                    limit = self._step_limit()
+                    out = self._zlib.flush(limit)
+                    if not out:
+                        break
+                    self._account(len(out))
+                    out_chunks.append(out)
+                    if len(out) < limit:
+                        break
+            except zlib.error as exc:
+                raise httpx.DecodingError(str(exc)) from exc
+            return out_chunks
+        if self._zstd_writer is not None:
+            import zstandard
+
+            self._zstd_chunks.clear()
+            try:
+                self._zstd_writer.flush()
+            except zstandard.ZstdError as exc:
+                raise httpx.DecodingError(str(exc)) from exc
+            out_chunks = list(self._zstd_chunks)
+            self._zstd_chunks.clear()
+            return out_chunks
+        return []
+
+
+def _make_bounded_decoder(
+    resp: Any, max_bytes: int, error_message: str
+) -> _BoundedStreamDecoder:
+    encodings = _parse_content_encodings(getattr(resp, "headers", None))
+    if len(encodings) > 1:
+        raise httpx.DecodingError(
+            f"Refusing stacked Content-Encoding header: {', '.join(encodings)}"
+        )
+    return _BoundedStreamDecoder(
+        encodings[0] if encodings else None, max_bytes, error_message
+    )
+
+
+async def _iter_bounded_bytes(resp: Any, max_bytes: int, error_message: str):
+    """Yield decoded response chunks while enforcing ``max_bytes`` during decompression."""
+    # Always reject stacked encodings even on pre-buffered responses.
+    decoder = _make_bounded_decoder(resp, max_bytes, error_message)
+    if not hasattr(resp, "aiter_raw") or hasattr(resp, "_content"):
+        # Pre-buffered responses (e.g. httpx.MockTransport Response(content=...))
+        # or minimal test doubles have already consumed/decoded the wire stream.
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if max_bytes and total > max_bytes:
+                raise DownloadTooLargeError(error_message)
+            yield chunk
+        return
+    async for raw in resp.aiter_raw():
+        for chunk in decoder.feed(raw):
+            yield chunk
+    for chunk in decoder.finish():
+        yield chunk
+
+
+def _iter_bounded_bytes_sync(resp: Any, max_bytes: int, error_message: str):
+    """Synchronous variant of ``_iter_bounded_bytes`` for Tika streaming."""
+    decoder = _make_bounded_decoder(resp, max_bytes, error_message)
+    if not hasattr(resp, "iter_raw") or hasattr(resp, "_content"):
+        total = 0
+        for chunk in resp.iter_bytes():
+            total += len(chunk)
+            if max_bytes and total > max_bytes:
+                raise DownloadTooLargeError(error_message)
+            yield chunk
+        return
+    for raw in resp.iter_raw():
+        for chunk in decoder.feed(raw):
+            yield chunk
+    for chunk in decoder.finish():
+        yield chunk
+
+
 # A failed Chromium navigation is sometimes reported by FlareSolverr as an
 # otherwise successful response: its API says ``status: ok`` and the solution
 # status is 200, but ``solution.response`` is Chrome's internal error page.  If
@@ -792,14 +1020,11 @@ async def _httpx_fetch(
                     await _assert_url_allowed(current)
                     continue
                 chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if max_bytes and total > max_bytes:
-                        raise DownloadTooLargeError(
-                            f"Response from {current!r} exceeds the "
-                            f"{max_bytes}-byte download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
-                        )
+                error_msg = (
+                    f"Response from {current!r} exceeds the "
+                    f"{max_bytes}-byte download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
+                )
+                async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
                     chunks.append(chunk)
                 ctype = resp.headers.get("content-type", "")
                 return resp.status_code, dict(resp.headers), b"".join(chunks), ctype
@@ -850,13 +1075,12 @@ async def _direct_resource_fetch(
                 chunks: list[bytes] = []
                 total = 0
                 undecided = not document_url and _generic_binary_ctype(ctype)
-                async for chunk in resp.aiter_bytes():
+                error_msg = (
+                    f"Response from {current!r} exceeds the {max_bytes}-byte "
+                    "download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
+                )
+                async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
                     total += len(chunk)
-                    if max_bytes and total > max_bytes:
-                        raise DownloadTooLargeError(
-                            f"Response from {current!r} exceeds the {max_bytes}-byte "
-                            "download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
-                        )
                     chunks.append(chunk)
                     if undecided and total >= min(sniff_bytes, max_bytes or sniff_bytes):
                         sample = b"".join(chunks)
@@ -895,17 +1119,14 @@ async def _flaresolverr_fetch(
             ) as resp:
                 resp.raise_for_status()
                 chunks: list[bytes] = []
-                total = 0
                 # FlareSolverr wraps the rendered body in JSON, so permit modest
                 # protocol overhead beyond the configured body limit.
                 response_limit = max_bytes + 1048576 if max_bytes else 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if response_limit and total > response_limit:
-                        raise DownloadTooLargeError(
-                            f"FlareSolverr response for {url!r} exceeds the configured "
-                            f"{max_bytes}-byte download cap."
-                        )
+                error_msg = (
+                    f"FlareSolverr response for {url!r} exceeds the configured "
+                    f"{max_bytes}-byte download cap."
+                )
+                async for chunk in _iter_bounded_bytes(resp, response_limit, error_msg):
                     chunks.append(chunk)
             data = json.loads(b"".join(chunks))
     if not isinstance(data, dict):
@@ -1003,17 +1224,14 @@ async def _firecrawl_fetch(
         async with httpx.AsyncClient(timeout=http_timeout) as client:
             async with client.stream("POST", api_url, json=payload, headers=headers) as resp:
                 chunks: list[bytes] = []
-                total = 0
                 # Firecrawl wraps the rendered page in JSON. Match the modest
                 # protocol-overhead allowance used for FlareSolverr.
                 response_limit = max_bytes + 1048576 if max_bytes else 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if response_limit and total > response_limit:
-                        raise DownloadTooLargeError(
-                            f"Firecrawl response for {url!r} exceeds the configured "
-                            f"{max_bytes}-byte download cap."
-                        )
+                error_msg = (
+                    f"Firecrawl response for {url!r} exceeds the configured "
+                    f"{max_bytes}-byte download cap."
+                )
+                async for chunk in _iter_bounded_bytes(resp, response_limit, error_msg):
                     chunks.append(chunk)
                 response_status = resp.status_code
 

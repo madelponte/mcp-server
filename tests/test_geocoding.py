@@ -65,6 +65,21 @@ def test_build_filters_strips_injection_chars():
 def test_build_filters_empty_returns_empty():
     assert _build_filters("") == []
     assert _build_filters('"\\') == []
+    assert _build_filters("\n\r\t") == []
+
+
+def test_build_filters_double_escapes_overpass_regex_metacharacters():
+    # Overpass QL unescapes string literals before passing the regex to POSIX ERE,
+    # so ERE metacharacters need double backslashes while spaces stay literal.
+    out = _build_filters(".*")
+    assert out == [f'["name"~"\\\\.\\\\*",i]["{key}"]' for key in _NAME_SEARCH_KEYS]
+    out2 = _build_filters("AT&T (Main) + Co.")
+    assert out2[0] == '["name"~"AT&T \\\\(Main\\\\) \\\\+ Co\\\\.",i]["amenity"]'
+
+
+def test_build_filters_strips_newlines_and_control_chars():
+    out = _build_filters("Joe's\nRoasters\r\t")
+    assert out == [f'["name"~"Joe\'s Roasters",i]["{key}"]' for key in _NAME_SEARCH_KEYS]
 
 
 # --------------------------- _haversine_m ---------------------------
@@ -213,8 +228,26 @@ def test_parse_coordinates_plain_text():
 def test_parse_coordinates_map_urls():
     apple = "https://maps.apple.com/place?ll=45.515118%2C-122.679485"
     osm = "https://openstreetmap.org/#map=18/45.5044526/-122.5494963"
+    gmaps = "https://www.google.com/maps/place/Portland/@45.515118,-122.679485,15z"
     assert _parse_coordinates(apple) == (45.515118, -122.679485)
     assert _parse_coordinates(osm) == (45.5044526, -122.5494963)
+    assert _parse_coordinates(gmaps) == (45.515118, -122.679485)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "2/15 Collins St, Melbourne",
+        "Unit 5, 100 Broadway, New York",
+        "75 001 Paris, France",
+        "Apt 4, 12 Main St, Boston",
+        "10/20 High Street, London",
+        "Route 66, 100 Main St",
+        "https://maps.apple.com/?ll=https://maps.apple.com/?ll=45.5,-122.6",
+    ],
+)
+def test_parse_coordinates_ignores_street_addresses_and_nested_urls(address):
+    assert _parse_coordinates(address) is None
 
 
 def test_parse_coordinates_rejects_invalid_ranges():

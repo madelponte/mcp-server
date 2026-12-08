@@ -18,7 +18,7 @@ import smtplib
 import ssl
 from email.errors import HeaderWriteError
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, getaddresses
 from pathlib import Path
 from typing import Annotated
 
@@ -40,11 +40,24 @@ log = logging.getLogger(__name__)
 # failure for a successful send. A partial send (some recipients accepted, some
 # refused) is reported as data, not raised — see below.
 
-# Deliberately permissive: a real address-syntax check (RFC 5322) is not worth
-# the complexity here. We only reject the obvious junk (missing '@', whitespace,
-# empty local/domain part) up front so a typo fails fast with a clear message;
-# the SMTP server is the real authority on whether an address is deliverable.
-_ADDR_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Reject whitespace, ASCII control characters, and RFC 5322 address/header
+# delimiters (commas, semicolons, angle brackets, quotes, comments, etc.) so a
+# single recipient string cannot smuggle multiple addresses past max_recipients
+# or EMAIL_ALLOWED_RECIPIENTS. The SMTP server remains the authority on
+# deliverability.
+_ADDR_RE = re.compile(
+    r"^[^\s@,;<>()\[\]\\\":\x00-\x1f\x7f]+"
+    r"@[^\s@,;<>()\[\]\\\":\x00-\x1f\x7f.]+"
+    r"(?:\.[^\s@,;<>()\[\]\\\":\x00-\x1f\x7f.]+)+$"
+)
+
+
+def _is_valid_address(addr: str) -> bool:
+    """Return True iff `addr` is a single bare addr-spec safe for MIME headers."""
+    if not addr or not _ADDR_RE.match(addr):
+        return False
+    parsed = getaddresses([addr])
+    return len(parsed) == 1 and parsed[0] == ("", addr)
 
 
 def _normalize_recipients(recipients: list[str] | None) -> tuple[list[str], list[str]]:
@@ -64,7 +77,7 @@ def _normalize_recipients(recipients: list[str] | None) -> tuple[list[str], list
         if key in seen:
             continue
         seen.add(key)
-        if _ADDR_RE.match(addr):
+        if _is_valid_address(addr):
             valid.append(addr)
         else:
             invalid.append(addr)
@@ -453,7 +466,7 @@ def register(mcp: FastMCP) -> None:
         )
 
         reply_to = (reply_to or "").strip() or None
-        if reply_to and not _ADDR_RE.match(reply_to):
+        if reply_to and not _is_valid_address(reply_to):
             raise ToolError(f"`reply_to` is not a valid email address: {reply_to}")
         allowlist = _recipient_allowlist()
         if reply_to and not _recipient_allowed(reply_to, allowlist):

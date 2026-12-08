@@ -273,11 +273,13 @@ def _build_filters(category: str) -> list[str]:
             base_filters = _FOOD_FILTERS  # a bare diet implies a place to eat
         else:
             # Unknown category: search POI names instead. Strip characters that
-            # could break out of the Overpass quoted string (prevents injection).
-            # Then escape regex metacharacters so a search like "Starbucks" is a
-            # literal match — without this, a term like ".*" would match every
-            # POI in the radius (a minor DoS / noise vector).
-            term = re.escape(re.sub(r'["\\]', "", category or "").strip())
+            # could break out of the Overpass quoted string (prevents injection)
+            # and collapse control characters (raw newlines break Overpass QL).
+            # Escape POSIX ERE metacharacters with a double backslash because
+            # Overpass QL unescapes string literals before passing them to ERE.
+            cleaned = re.sub(r'["\\]', "", category or "")
+            cleaned = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned).split())
+            term = _OVERPASS_ERE_META_RE.sub(r"\\\\\1", cleaned)
             if not term:
                 return []
             # Constrain the name regex to elements carrying an indexed POI key so
@@ -392,46 +394,66 @@ def _valid_lat_lon(lat: float, lon: float) -> bool:
     return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
 
 
-def _parse_coordinates(text: str | None) -> tuple[float, float] | None:
-    """Extract latitude/longitude from plain text or common map URLs.
+_OVERPASS_ERE_META_RE = re.compile(r"([.^$*+?()\[\]{}|])")
 
-    Supports values a model is likely to lift from map search results:
-    ``45.515118,-122.679485``, ``45.515118 -122.679485``, Apple Maps ``ll=``,
-    and OpenStreetMap ``#map=zoom/lat/lon`` fragments.
-    """
-    raw = (text or "").strip()
-    if not raw:
-        return None
+_PLAIN_COORDS_RE = re.compile(
+    r"^\s*([-+]?\d+(?:\.\d+)?)\s*[,/ ]\s*([-+]?\d+(?:\.\d+)?)\s*$"
+)
 
-    parsed = urlparse(raw)
-    query = parse_qs(parsed.query)
-    for key in ("ll", "sll"):
-        values = query.get(key)
-        if values:
-            coords = _parse_coordinates(values[0])
-            if coords:
-                return coords
 
-    fragment = unquote(parsed.fragment or "")
-    match = re.search(
-        r"(?:^|/)map=\d+(?:\.\d+)?/([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)",
-        fragment,
-    )
-    if match:
-        lat, lon = float(match.group(1)), float(match.group(2))
-        if _valid_lat_lon(lat, lon):
-            return lat, lon
-
-    match = re.search(
-        r"(?<![-+\d.])([-+]?\d+(?:\.\d+)?)\s*[,/ ]\s*([-+]?\d+(?:\.\d+)?)(?![\d.])",
-        raw,
-    )
+def _parse_plain_coordinates(text: str | None) -> tuple[float, float] | None:
+    """Parse a standalone 'lat,lon' / 'lat lon' / 'lat/lon' string (anchored)."""
+    match = _PLAIN_COORDS_RE.fullmatch((text or "").strip())
     if not match:
         return None
     lat, lon = float(match.group(1)), float(match.group(2))
     if _valid_lat_lon(lat, lon):
         return lat, lon
     return None
+
+
+def _parse_coordinates(text: str | None) -> tuple[float, float] | None:
+    """Extract latitude/longitude from plain text or common map URLs.
+
+    Supports values a model is likely to lift from map search results:
+    ``45.515118,-122.679485``, ``45.515118 -122.679485``, Apple Maps ``ll=``,
+    Google Maps ``/@lat,lon``, and OpenStreetMap ``#map=zoom/lat/lon``.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    parsed = urlparse(raw)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        query = parse_qs(parsed.query)
+        for key in ("ll", "sll"):
+            values = query.get(key)
+            if values:
+                coords = _parse_plain_coordinates(values[0])
+                if coords:
+                    return coords
+
+        fragment = unquote(parsed.fragment or "")
+        match = re.search(
+            r"(?:^|/)map=\d+(?:\.\d+)?/([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)",
+            fragment,
+        )
+        if match:
+            lat, lon = float(match.group(1)), float(match.group(2))
+            if _valid_lat_lon(lat, lon):
+                return lat, lon
+
+        path_match = re.search(
+            r"/@([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)(?:[,/]|$)",
+            parsed.path or "",
+        )
+        if path_match:
+            lat, lon = float(path_match.group(1)), float(path_match.group(2))
+            if _valid_lat_lon(lat, lon):
+                return lat, lon
+        return None
+
+    return _parse_plain_coordinates(raw)
 
 
 def _parse_osm_object_url(text: str | None) -> tuple[str, str] | None:
