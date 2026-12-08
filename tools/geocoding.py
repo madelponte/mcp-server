@@ -312,6 +312,7 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dphi = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    a = min(1.0, max(0.0, a))
     return 2 * r * math.asin(math.sqrt(a))
 
 
@@ -662,10 +663,12 @@ async def _reverse_geocode(lat: float, lon: float, detailed: bool = False) -> di
     if item.get("error"):
         raise ToolError(f"Could not reverse-geocode {lat:.7f}, {lon:.7f}: {item['error']}")
 
+    parsed_lat = _parse_float(item.get("lat"))
+    parsed_lon = _parse_float(item.get("lon"))
     entry = _nominatim_entry(
         item,
-        _parse_float(item.get("lat")) or lat,
-        _parse_float(item.get("lon")) or lon,
+        lat if parsed_lat is None else parsed_lat,
+        lon if parsed_lon is None else parsed_lon,
         detailed=detailed,
     )
     _cache.set(cache_key, entry)
@@ -841,10 +844,13 @@ async def _nearby_towns(
     )
     elements = await _overpass(query_ql)
 
-    # `town in display_name` only excludes names that are substrings of the center
-    # label (e.g. "Sacramento" out of "Sacramento, …"), so a distinct neighbor like
-    # "West Sacramento" — not a substring — is correctly kept.
-    exclude_l = (exclude or "").lower()
+    # Exclude the origin place by exact match against comma-separated components
+    # of its display name (e.g. "Sacramento" in "Sacramento, Sacramento County,
+    # California"), avoiding substring false positives (so "Sacramento" is kept
+    # when searching near "West Sacramento", and "York" near "New York").
+    exclude_parts = {
+        part.strip().lower() for part in (exclude or "").split(",") if part.strip()
+    }
     towns = []
     for el in elements:
         if el.get("type") == "node":
@@ -859,7 +865,7 @@ async def _nearby_towns(
         name = tags.get("name")
         if not name:
             continue
-        if exclude_l and name.lower() in exclude_l:
+        if exclude_parts and name.strip().lower() in exclude_parts:
             continue
 
         dist = _haversine_m(lat, lon, e_lat, e_lon)
@@ -983,14 +989,14 @@ def register(mcp: FastMCP) -> None:
             if latitude is not None and longitude is not None:
                 coords = (float(latitude), float(longitude))
             elif near and near.strip():
-                coords = _parse_coordinates(near)
-                osm_object = _parse_osm_object_url(near) if not coords else None
+                osm_object = _parse_osm_object_url(near)
+                coords = _parse_coordinates(near) if not osm_object else None
 
-            if coords:
-                payload = await _place_lookup_coords(*coords)
-                return structured_result(log, "find_nearby_places", payload)
             if osm_object:
                 payload = await _place_lookup_osm_object(*osm_object)
+                return structured_result(log, "find_nearby_places", payload)
+            if coords:
+                payload = await _place_lookup_coords(*coords)
                 return structured_result(log, "find_nearby_places", payload)
 
             if not (near and near.strip()):
@@ -1021,14 +1027,14 @@ def register(mcp: FastMCP) -> None:
                     "Latitude must be -90..90 and longitude -180..180."
                 )
         elif near and near.strip():
-            coords = _parse_coordinates(near)
-            if coords:
-                lat, lon = coords
-            elif osm_object := _parse_osm_object_url(near):
+            osm_object = _parse_osm_object_url(near)
+            if osm_object:
                 match = await _lookup_osm_object(*osm_object)
                 lat = match["latitude"]
                 lon = match["longitude"]
                 center_name = match["name"]
+            elif coords := _parse_coordinates(near):
+                lat, lon = coords
             elif _is_relative_location(near):
                 raise ToolError(
                     f"'{near.strip()}' is a relative location, and this server "

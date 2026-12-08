@@ -1046,8 +1046,17 @@ async def _stream_with_redirects(
     async with _limit("direct", cfg.max_concurrent_direct_fetches):
         client = _fetch_client(verify_ssl)
         current = url
+        deadline = time.monotonic() + timeout if isinstance(timeout, (int, float)) else None
         for _ in range(MAX_REDIRECTS + 1):
-            async with client.stream("GET", current, headers=headers, timeout=timeout) as resp:
+            hop_timeout: Any = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpx.TimeoutException(
+                        f"Timed out after {timeout:.1f}s while following redirects for {url!r}"
+                    )
+                hop_timeout = remaining
+            async with client.stream("GET", current, headers=headers, timeout=hop_timeout) as resp:
                 _assert_peer_allowed(current, resp)
                 location = resp.headers.get("location")
                 if resp.is_redirect and location:
@@ -1311,11 +1320,20 @@ async def _firecrawl_fetch(
                 chunks.append(chunk)
             response_status = resp.status_code
 
+    raw_body = b"".join(chunks)
     try:
-        response_data = json.loads(b"".join(chunks))
+        response_data = json.loads(raw_body)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        if response_status < 200 or response_status >= 300:
+            snippet = " ".join(raw_body.decode("utf-8", errors="replace").split())[:200]
+            detail = f": {snippet}" if snippet else ""
+            raise RuntimeError(f"Firecrawl returned HTTP {response_status}{detail}") from exc
         raise RuntimeError("Firecrawl returned invalid JSON.") from exc
     if not isinstance(response_data, dict):
+        if response_status < 200 or response_status >= 300:
+            raise RuntimeError(
+                f"Firecrawl returned HTTP {response_status}: unexpected JSON payload"
+            )
         raise RuntimeError("Firecrawl returned a JSON value that is not an object.")
 
     if response_status < 200 or response_status >= 300:

@@ -1230,3 +1230,44 @@ def test_flaresolverr_and_firecrawl_reuse_pooled_backend_client(monkeypatch, pat
     same_client, pool_size = run(scenario())
     assert same_client is True
     assert pool_size == 1
+
+
+def test_redirect_loop_enforces_total_wall_clock_deadline(monkeypatch, patch_httpx):
+    """#39: Total timeout budget is shared across redirect hops instead of reset per hop."""
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    now = [100.0]
+    monkeypatch.setattr(web_fetch.time, "monotonic", lambda: now[0])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Advance clock past total deadline during the first redirect hop.
+        now[0] += 6.0
+        return httpx.Response(302, headers={"Location": "https://example.com/hop2"})
+
+    patch_httpx(handler)
+    with pytest.raises(httpx.TimeoutException, match="following redirects"):
+        run(web_fetch._httpx_fetch("https://example.com/start", 5.0, "ua", False))
+
+
+def test_firecrawl_non_2xx_html_error_reports_http_status_not_invalid_json(patch_httpx):
+    """#39: Non-2xx HTML gateway errors from Firecrawl must report HTTP status, not invalid JSON."""
+    patch_httpx(
+        lambda req: httpx.Response(
+            502,
+            content=b"<html><body>502 Bad Gateway</body></html>",
+            headers={"Content-Type": "text/html"},
+        )
+    )
+    with pytest.raises(RuntimeError, match=r"HTTP 502.*502 Bad Gateway"):
+        run(
+            web_fetch._firecrawl_fetch(
+                "https://example.com/a",
+                api_url="https://api.firecrawl.dev/v2/scrape",
+                api_key="fc-test",
+                timeout_seconds=10,
+            )
+        )

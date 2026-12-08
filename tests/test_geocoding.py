@@ -822,3 +822,69 @@ def test_find_nearby_places_degrades_gracefully_when_nearby_towns_fails(monkeypa
     assert out["count"] == 1
     assert out["results"][0]["name"] == "Bean Co"
     assert out["nearby_towns"] == []
+
+
+def test_geocoding_edge_cases_haversine_zero_coords_nearby_towns_and_osm_precedence(
+    monkeypatch, tool_fns
+):
+    """#42: Antipodal haversine, 0.0 coords, exact nearby-town exclusion, and OSM URL precedence."""
+    import json as _json
+    import math
+
+    # Antipodal points must not trigger math domain error in asin.
+    dist = geo._haversine_m(0.0, 0.0, 0.0, 180.0)
+    assert math.isfinite(dist) and dist > 20_000_000
+
+    # 0.0 coords returned by Nominatim must not fall back to input lat/lon.
+    async def fake_nominatim_get_json(path, params, **kwargs):
+        return {
+            "lat": "0.0",
+            "lon": "0.0",
+            "display_name": "Null Island",
+            "address": {},
+        }
+
+    monkeypatch.setattr(geo, "_nominatim_get_json", fake_nominatim_get_json)
+    monkeypatch.setattr(geo, "_cache", geo.TTLCache(0, 8))
+    rev = run(geo._reverse_geocode(0.1, 0.2))
+    assert rev["latitude"] == 0.0
+    assert rev["longitude"] == 0.0
+
+    # Exact component matching in _nearby_towns keeps "Sacramento" near "West Sacramento".
+    async def fake_overpass(query_ql):
+        return [
+            {"type": "node", "lat": 38.58, "lon": -121.49, "tags": {"name": "Sacramento", "place": "city"}},
+            {"type": "node", "lat": 38.58, "lon": -121.53, "tags": {"name": "West Sacramento", "place": "city"}},
+        ]
+
+    monkeypatch.setattr(geo, "_overpass", fake_overpass)
+    towns = run(geo._nearby_towns(38.58, -121.53, 5, "West Sacramento, Yolo County, California"))
+    names = [t["name"] for t in towns]
+    assert "Sacramento" in names
+    assert "West Sacramento" not in names
+
+    # OSM object URL with #map=lat/lon must resolve the OSM object, not just viewport coords.
+    called = []
+
+    async def fake_lookup_osm_object(osm_type, osm_id, detailed=False):
+        called.append((osm_type, osm_id))
+        return {
+            "name": "Target Way",
+            "latitude": 45.515,
+            "longitude": -122.678,
+            "class": "building",
+            "type": "yes",
+            "address": {},
+        }
+
+    monkeypatch.setattr(geo, "_lookup_osm_object", fake_lookup_osm_object)
+    out = _json.loads(
+        run(
+            tool_fns["find_nearby_places"](
+                near="https://www.openstreetmap.org/way/12345#map=18/45.5152/-122.6784",
+                place_details=True,
+            )
+        )
+    )
+    assert called == [("W", "12345")]
+    assert out["place"]["name"] == "Target Way"

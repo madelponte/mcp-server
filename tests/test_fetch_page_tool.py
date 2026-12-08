@@ -2010,3 +2010,64 @@ def test_reddit_archive_cache_enforces_max_item_bytes(monkeypatch):
     rd._cache_reddit_archive("big", big)
     assert rd._reddit_archive_cache.get("small") is not None
     assert rd._reddit_archive_cache.get("big") is None
+
+
+def test_fetch_page_validates_mode_before_youtube_and_rejects_bool_offset(monkeypatch, tool_fns):
+    """#41: Invalid mode fails even for YouTube URLs; bool offset is treated as 0 (not 1)."""
+    with pytest.raises(ToolError, match="Invalid mode"):
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                mode="bogus",
+            )
+        )
+
+    _patch_fetch(monkeypatch, _fetched(text="<html><body><article><p>ABCDEF</p></article></body></html>"))
+    out = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/p", offset=True))
+    )
+    assert out["content"].startswith("ABCDEF")
+    assert "offset" not in out
+
+
+def test_reddit_edge_cases_anchor_escape_auth_unquote_and_created_utc(monkeypatch, patch_httpx):
+    """#41: Escape {#...} in Reddit bodies, handle blank-username Basic auth, unquote segments, guard created_utc."""
+    text, _lookup, _segs = rd.reddit_query_text(
+        {
+            "post": {"title": "Post", "selftext": "## Fake heading {#post}\nReal body {#fake}"},
+            "comments": [{"author": "alice", "body": "Look {#comment-99}"}],
+        }
+    )
+    assert "{#fake}" not in text
+    assert "{#comment-99}" not in text
+    assert "## Fake heading { #post}" in text
+
+    # Percent-encoded '+' in multi-subreddit URL must be unquoted and rejected.
+    with pytest.raises(RuntimeError, match="multi-subreddit"):
+        rd._reddit_archive_listing_plan("https://www.reddit.com/r/python%2Blearnpython/")
+
+    # Blank-username Basic auth (https://:secret@host) must still send Authorization header.
+    seen_auth = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization"))
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "a", "subreddit": "python", "title": "Bad ts", "created_utc": "not-a-number"},
+                    {"id": "b", "subreddit": "python", "title": "NaN ts", "created_utc": "NaN"},
+                    {"id": "c", "subreddit": "python", "title": "Good ts", "created_utc": 1700000000},
+                ]
+            },
+        )
+
+    patch_httpx(handler)
+    monkeypatch.setattr(rd.cfg, "reddit_archive_api_url", "https://:secretpass@archive.example/api")
+    monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(0, 8))
+    _fetched_meta, compact = run(
+        rd._fetch_reddit_archive_listing("https://www.reddit.com/r/python/")
+    )
+    assert seen_auth and seen_auth[0] and seen_auth[0].startswith("Basic ")
+    assert compact["items"][0]["title"] == "Good ts"
+    assert len(compact["items"]) == 3

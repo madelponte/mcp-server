@@ -21,6 +21,7 @@ import asyncio
 from http import cookiejar
 import json
 import logging
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -805,7 +806,11 @@ async def _reddit_archive_get(path: str, params: dict) -> tuple[str, Any]:
 
 async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
     base = urlparse(cfg.reddit_archive_api_url.strip().rstrip("/"))
-    auth = (unquote(base.username), unquote(base.password or "")) if base.username else None
+    auth = (
+        (unquote(base.username or ""), unquote(base.password or ""))
+        if base.username is not None or base.password is not None
+        else None
+    )
     # Use Basic auth separately so neither provenance nor HTTP URLs include userinfo.
     public_base = base._replace(netloc=base.netloc.rsplit("@", 1)[-1]).geturl()
     request_url = f"{public_base}{path}?{urlencode(params)}"
@@ -1003,7 +1008,7 @@ def _reddit_archive_listing_plan(url: str) -> tuple[dict, dict[str, tuple[str, d
     Returns (listing metadata, {"posts"|"comments": (path, params)}) or raises
     RuntimeError for pages the archive cannot list.
     """
-    segments = [s for s in _reddit_clean_path(url).split("/") if s]
+    segments = [unquote(s) for s in _reddit_clean_path(url).split("/") if s]
     lowered = [s.lower() for s in segments]
     limit = cfg.reddit_archive_max_listing
     common = {"sort": "desc", "limit": limit}
@@ -1178,6 +1183,16 @@ def _archive_comment_item(item: dict) -> dict:
     return {k: v for k, v in out.items() if v is not None}
 
 
+def _sort_timestamp(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return ts if math.isfinite(ts) else 0.0
+
+
 async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
     """Return a newest-first archive listing for a subreddit, search, or user."""
     meta, requests = _reddit_archive_listing_plan(url)
@@ -1203,7 +1218,7 @@ async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
         render = _archive_post_item if key == "posts" else _archive_comment_item
         for raw in result[1]:
             if isinstance(raw, dict):
-                items.append((float(raw.get("created_utc") or 0), render(raw)))
+                items.append((_sort_timestamp(raw.get("created_utc")), render(raw)))
     if request_url is None:
         raise RuntimeError("; ".join(failures.values()))
 
@@ -1313,7 +1328,8 @@ def reddit_query_text(
     def body(text: Any) -> None:
         if isinstance(text, str):
             for line in text.split("\n"):
-                add(line, line)
+                safe = line.replace("{#", "{ #")
+                add(safe, safe)
 
     def details(*parts: str) -> str:
         joined = ", ".join(part for part in parts if part)

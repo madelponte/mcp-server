@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -306,6 +307,17 @@ def _truncate_sample(text: str, limit: int) -> str:
     return text[:half] + "\n...[middle omitted]...\n" + text[-half:]
 
 
+_DELIMITER_TAG_RE = re.compile(r"</?untrusted_page_text\b[^>]*>", re.IGNORECASE)
+
+
+def _neutralize_prompt_delimiters(text: str) -> str:
+    """Escape XML-like prompt wrapper tags so untrusted page text cannot break out."""
+    return _DELIMITER_TAG_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+    )
+
+
 def _classifier_sample(html: str, limit: int) -> str:
     try:
         text = _visible_sample(BeautifulSoup(html, "lxml"))
@@ -333,6 +345,7 @@ async def classify_ambiguous_page(
         sample = _truncate_sample(visible_sample, limit)
     else:
         sample = await anyio.to_thread.run_sync(_classifier_sample, html, limit)
+    sample = _neutralize_prompt_delimiters(sample)
     prompt = (
         "Classify the fetched browser output below. Decide whether it contains the "
         "real requested web page, an access/bot/CAPTCHA block, an unusable error or "
@@ -368,7 +381,19 @@ async def classify_ambiguous_page(
         raw = envelope["choices"][0]["message"]["content"]
         data: Any = json.loads(raw) if isinstance(raw, str) else raw
         label = str(data.get("verdict", "uncertain")).lower()
-        confidence = float(data.get("confidence", 0))
+        raw_confidence = data.get("confidence", 0)
+        if isinstance(raw_confidence, bool):
+            confidence = 0.0
+        else:
+            confidence = float(raw_confidence)
+        if not math.isfinite(confidence):
+            return PageAssessment(
+                PageVerdict.UNCERTAIN,
+                0.0,
+                "invalid_classifier_confidence",
+                assessment.metrics,
+                source="llm",
+            )
         mapping = {
             "real": PageVerdict.ACCEPT,
             "accept": PageVerdict.ACCEPT,

@@ -538,11 +538,13 @@ def _finnhub_earnings(symbol: str, limit: int) -> dict | None:
     data = _http_get_json(
         "https://finnhub.io/api/v1/stock/earnings", {"symbol": symbol, "token": token}
     )
-    if not data:
+    if not isinstance(data, list) or not data:
         return None
 
     rows = []
     for row in data[:limit]:
+        if not isinstance(row, dict):
+            continue
         rows.append({
             "period": row.get("period"),
             "year": row.get("year"),
@@ -552,6 +554,8 @@ def _finnhub_earnings(symbol: str, limit: int) -> dict | None:
             "surprise": _safe_float(row.get("surprise")),
             "surprise_percent": _safe_float(row.get("surprisePercent")),
         })
+    if not rows:
+        return None
 
     return {"provider": "finnhub", "symbol": symbol, "earnings": rows}
 
@@ -565,19 +569,24 @@ def _finnhub_news(symbol: str, limit: int, days: int = 7) -> dict | None:
         "https://finnhub.io/api/v1/company-news",
         {"symbol": symbol, "from": from_date, "to": to_date, "token": token},
     )
-    if not data:
+    if not isinstance(data, list) or not data:
         return None
 
     articles = []
     for item in data[:limit]:
+        if not isinstance(item, dict):
+            continue
+        summary = item.get("summary")
         articles.append({
             "headline": item.get("headline"),
             "source": item.get("source"),
-            "summary": (item.get("summary") or "")[:500],
+            "summary": summary[:500] if isinstance(summary, str) else "",
             "url": item.get("url"),
             "published": _ts_to_iso(item.get("datetime")),
             "category": item.get("category"),
         })
+    if not articles:
+        return None
     return {
         "provider": "finnhub",
         "symbol": symbol,
@@ -990,20 +999,29 @@ def _yfinance_news(symbol: str, limit: int, days: int | None = None) -> dict | N
         news = ticker.news or []
     except Exception:
         return None
-    if not news:
+    if not isinstance(news, list) or not news:
         return None
 
     articles = []
     for item in news[:limit]:
-        content = item.get("content") if isinstance(item, dict) else None
-        if content:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, dict) and content:
             pub_ts = content.get("pubDate") or content.get("displayTime")
             published = pub_ts if isinstance(pub_ts, str) else _ts_to_iso(pub_ts)
+            provider = content.get("provider")
+            canonical = content.get("canonicalUrl")
+            click_through = content.get("clickThroughUrl")
+            summary = content.get("summary")
             articles.append({
                 "headline": content.get("title"),
-                "source": (content.get("provider") or {}).get("displayName"),
-                "summary": (content.get("summary") or "")[:500],
-                "url": (content.get("canonicalUrl") or {}).get("url") or (content.get("clickThroughUrl") or {}).get("url"),
+                "source": provider.get("displayName") if isinstance(provider, dict) else None,
+                "summary": summary[:500] if isinstance(summary, str) else "",
+                "url": (
+                    (canonical.get("url") if isinstance(canonical, dict) else None)
+                    or (click_through.get("url") if isinstance(click_through, dict) else None)
+                ),
                 "published": published,
             })
         else:
@@ -1014,6 +1032,8 @@ def _yfinance_news(symbol: str, limit: int, days: int | None = None) -> dict | N
                 "url": item.get("link"),
                 "published": _ts_to_iso(item.get("providerPublishTime")),
             })
+    if not articles:
+        return None
 
     return {"provider": "yfinance", "symbol": symbol, "count": len(articles), "articles": articles}
 
@@ -2010,7 +2030,12 @@ def register(mcp: FastMCP) -> None:
             if isinstance(sections, str):
                 requested = sections.split(",")
             else:
-                requested = [part for s in sections for part in (s or "").split(",")]
+                if not all(isinstance(s, str) for s in sections):
+                    raise ToolError(
+                        "sections must be section name strings. Valid sections are: "
+                        + ", ".join(VALID_SECTIONS) + "."
+                    )
+                requested = [part for s in sections for part in s.split(",")]
         normalized: list[str] = []
         for s in requested:
             key = (s or "").strip().lower()

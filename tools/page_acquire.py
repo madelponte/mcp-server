@@ -69,6 +69,7 @@ _acquire_waiters: dict[asyncio.Task, int] = {}
 # bound: past this many tracked hosts, expired entries are swept and, if that is
 # not enough, the oldest-tracked hosts are dropped.
 _MAX_TRACKED_HOSTS = 1024
+_MAX_TRACKED_URLS_PER_HOST = 64
 
 
 def _host(url: str) -> str:
@@ -91,7 +92,7 @@ def _prune_host(host: str, now: float) -> None:
 
 def _bound_host_tables(now: float) -> None:
     """Keep the per-host circuit tables under ``_MAX_TRACKED_HOSTS`` entries."""
-    if len(_host_failures) <= _MAX_TRACKED_HOSTS:
+    if len(_host_failures) <= _MAX_TRACKED_HOSTS and len(_open_circuits) <= _MAX_TRACKED_HOSTS:
         return
     for host in list(_host_failures):
         _prune_host(host, now)
@@ -103,6 +104,10 @@ def _bound_host_tables(now: float) -> None:
         oldest = next(iter(_host_failures))
         _host_failures.pop(oldest, None)
         _open_circuits.pop(oldest, None)
+    while len(_open_circuits) > _MAX_TRACKED_HOSTS:
+        oldest = next(iter(_open_circuits))
+        _open_circuits.pop(oldest, None)
+        _host_failures.pop(oldest, None)
 
 
 def _circuit_open(url: str) -> bool:
@@ -115,21 +120,26 @@ def _circuit_open(url: str) -> bool:
 
 
 def _record_browser_failure(url: str) -> None:
-    if not cfg.circuit_breaker_enabled:
+    if not cfg.circuit_breaker_enabled or not cfg.firecrawl_api_key.strip():
         return
     host = _host(url)
     now = time.monotonic()
     _prune_host(host, now)
-    _host_failures[host][url] = now
-    _bound_host_tables(now)
     threshold = max(1, cfg.circuit_breaker_failure_threshold)
-    if len(_host_failures[host]) >= threshold:
+    failures = _host_failures[host]
+    failures.pop(url, None)
+    failures[url] = now
+    max_urls = max(threshold, _MAX_TRACKED_URLS_PER_HOST)
+    while len(failures) > max_urls:
+        failures.pop(next(iter(failures)), None)
+    if len(failures) >= threshold:
         _open_circuits[host] = now + max(0, cfg.circuit_breaker_ttl_seconds)
         log.warning(
             "Opening FlareSolverr circuit for host %s after %d distinct URL failures",
             host,
-            len(_host_failures[host]),
+            len(failures),
         )
+    _bound_host_tables(now)
 
 
 def _record_browser_success(url: str) -> None:
@@ -255,7 +265,8 @@ async def _firecrawl(
     *,
     probe_status: int | None = None,
 ) -> tuple[dict | None, str | None]:
-    if _host(url) == "reddit.com":
+    host = _host(url)
+    if host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
         return None, "Firecrawl does not support Reddit"
     if not cfg.firecrawl_api_key.strip():
         return None, "Firecrawl is not configured"

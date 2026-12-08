@@ -127,7 +127,8 @@ def _fetch_page_desc(prefix: str) -> str:
         "parallel and filtered before returning the needed content to the model. "
         "Use it to read an " + prefix + "search_web result in depth, or to read "
         "documents (PDF/Word/Excel/RTF/EPUB).\n\n"
-        "Returns JSON {url,format,provenance?,content,anchor?,citation_url?,query?,"
+        "Returns JSON {url,original_url?,status?,content_type?,via?,format,content,"
+        "anchor?,citation_url?,query?,"
         "match_count?,match_metadata?,matching_toc?,sections?,truncated?,offset?,"
         "continuation_anchor?,next_offset?,"
         "content_length?,content_format?,note?} "
@@ -283,7 +284,7 @@ def _resolve_query_control(
     minimum: int,
 ) -> int:
     """Resolve a model-requested query control against its safe configured cap."""
-    value = default if requested is None else requested
+    value = default if requested is None or isinstance(requested, bool) else requested
     try:
         value = int(value)
     except (TypeError, ValueError):
@@ -1226,6 +1227,10 @@ async def _fetch_one(
         minimum=0,
     )
 
+    mode = (mode or "text").lower().strip()
+    if mode not in ("text", "structured"):
+        raise ToolError(f"Invalid mode '{mode}'. Use 'text' or 'structured'.")
+
     # A YouTube video URL has no useful scrapeable page content — the actual
     # content is the spoken transcript. Detect it and return the transcript
     # directly (via the YouTube helper) instead of fetching the watch page,
@@ -1239,10 +1244,6 @@ async def _fetch_one(
             context_lines=resolved_context_lines,
             include_match_toc=include_match_toc,
         )
-
-    mode = (mode or "text").lower().strip()
-    if mode not in ("text", "structured"):
-        raise ToolError(f"Invalid mode '{mode}'. Use 'text' or 'structured'.")
 
     section = (section or "").strip() or None
 
@@ -1509,7 +1510,11 @@ def register(mcp: FastMCP) -> None:
         # One URL per call. Reading several pages is done by calling the tool
         # again rather than batching, which small models handled unreliably.
         # `_fetch_one` validates the URL (scheme/blank) and raises ToolError.
-        resolved_offset = offset if isinstance(offset, int) and offset > 0 else 0
+        resolved_offset = (
+            offset
+            if isinstance(offset, int) and not isinstance(offset, bool) and offset > 0
+            else 0
+        )
         payload = await _fetch_one(
             url,
             mode,

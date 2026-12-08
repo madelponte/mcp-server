@@ -992,3 +992,29 @@ def test_stock_close_clients_closes_tracked_sessions(monkeypatch):
     s2 = stock._session_for_thread()
     assert s2 is not s1
     run(stock.close_clients())
+
+
+def test_stock_rejects_non_string_sections_json_items_and_guards_malformed_provider_payloads(
+    monkeypatch, tool_fns
+):
+    """#42: Non-string sections items raise ToolError; malformed news/earnings payloads return None."""
+    with pytest.raises(ToolError, match="section name strings"):
+        run(tool_fns["get_company_data"](symbol="AAPL", sections='[123, "quote"]'))
+
+    monkeypatch.setattr(stock.cfg, "finnhub_api_key", "fh-key")
+    monkeypatch.setattr(stock, "_http_get_json", lambda *a, **kw: {"error": "not a list"})
+    assert stock._finnhub_earnings("AAPL", 4) is None
+    assert stock._finnhub_news("AAPL", 4) is None
+
+    monkeypatch.setattr(stock, "_http_get_json", lambda *a, **kw: ["not-a-dict", None])
+    assert stock._finnhub_earnings("AAPL", 4) is None
+    assert stock._finnhub_news("AAPL", 4) is None
+
+    class BadNewsTicker:
+        news = ["not-a-dict", {"content": "not-a-dict", "title": "Fallback title", "publisher": "Pub"}]
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", lambda sym: BadNewsTicker())
+    res = stock._yfinance_news("AAPL", 5)
+    assert res is not None
+    assert res["count"] == 1
+    assert res["articles"][0]["headline"] == "Fallback title"

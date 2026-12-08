@@ -188,7 +188,8 @@ def _heading_anchor_records(soup: BeautifulSoup, base_url: str = "") -> dict[int
     local anchors get document-order suffixes.
     """
     records: dict[int, dict] = {}
-    used: dict[str, int] = {}
+    used_counts: dict[str, int] = {}
+    used_anchors: set[str] = set()
     source_url = urldefrag(base_url)[0]
     for heading in soup.find_all(_HEADING_TAGS):
         text = _heading_text(heading)
@@ -197,9 +198,13 @@ def _heading_anchor_records(soup: BeautifulSoup, base_url: str = "") -> dict[int
         fragment = _source_heading_fragment(heading)
         source_anchor = bool(fragment and _SOURCE_ANCHOR_RE.fullmatch(fragment))
         base_anchor = fragment if source_anchor else f"cite-{_anchor_slug(text)}"
-        count = used.get(base_anchor, 0) + 1
-        used[base_anchor] = count
+        count = used_counts.get(base_anchor, 0) + 1
         anchor = base_anchor if count == 1 else f"{base_anchor}-{count}"
+        while anchor in used_anchors:
+            count += 1
+            anchor = f"{base_anchor}-{count}"
+        used_counts[base_anchor] = count
+        used_anchors.add(anchor)
         record = {
             "level": int(heading.name[1]),
             "text": text,
@@ -312,11 +317,20 @@ def _table_of_contents(outline: list[dict], jsonld: list) -> list[str] | None:
 
 
 def _page_title(soup: BeautifulSoup) -> str | None:
-    if soup.title and soup.title.string:
-        return soup.title.string.strip()
+    if soup.title:
+        parts = [
+            str(node)
+            for node in soup.title.find_all(string=True)
+            if type(node) is NavigableString
+        ]
+        title = " ".join("".join(parts).split())
+        if title:
+            return title
     og = soup.find("meta", attrs={"property": "og:title"})
     if og and og.get("content"):
-        return og["content"].strip()
+        og_title = " ".join(str(og["content"]).split())
+        if og_title:
+            return og_title
     return None
 
 
@@ -469,6 +483,10 @@ def _standalone_image_description(
     return None, None
 
 
+def _is_http_url(url: str) -> bool:
+    return urlsplit(url).scheme.lower() in ("http", "https")
+
+
 def _image_src(img, base_url: str) -> str | None:
     raw = (
         img.get("src")
@@ -479,10 +497,10 @@ def _image_src(img, base_url: str) -> str | None:
     if not raw:
         srcset = (img.get("srcset") or img.get("data-srcset") or "").strip()
         raw = srcset.split(",", 1)[0].strip().split(" ", 1)[0] if srcset else ""
-    if not raw or raw.startswith(("data:", "blob:", "javascript:")):
+    if not raw or raw.casefold().startswith(("data:", "blob:", "javascript:")):
         return None
     resolved = urljoin(base_url, raw)
-    return resolved[:500] if resolved.startswith(("http://", "https://")) else None
+    return resolved[:500] if _is_http_url(resolved) else None
 
 
 def _metadata_image_descriptions(
@@ -774,9 +792,12 @@ def _external_href(href: str, base_url: str) -> str | None:
     """Absolute http(s) URL for `href`, or None if it isn't independently
     followable (an in-page anchor, javascript:/data:/mailto:, or empty)."""
     href = (href or "").strip()
-    if not href or href.startswith(("#", "javascript:", "data:", "mailto:")):
+    if not href or href.startswith("#"):
         return None
-    return urljoin(base_url, href)
+    if href.casefold().startswith(("javascript:", "data:", "mailto:", "blob:", "tel:")):
+        return None
+    resolved = urljoin(base_url, href)
+    return resolved if _is_http_url(resolved) else None
 
 
 def _is_citation_marker(link) -> bool:
@@ -900,10 +921,14 @@ def _markdown_from_soup(
                 a["href"] = url
             else:
                 a.unwrap()
-        elif not href or href.startswith(("javascript:", "data:")):
+        elif not href:
             a.unwrap()  # keep the text, drop the unfollowable link
         else:
-            a["href"] = urljoin(base_url, href)
+            url = _external_href(href, base_url)
+            if url:
+                a["href"] = url
+            else:
+                a.unwrap()
 
     for t in soup(["nav", "aside", "form", "button"]):
         t.decompose()

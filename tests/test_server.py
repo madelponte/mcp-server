@@ -584,3 +584,23 @@ def test_lifespan_cleanup_runs_hooks_even_if_inner_raises_during_shutdown():
             [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}],
         )
     assert ran == [True]
+
+
+def test_show_tool_json_without_tool_name_outputs_valid_json_list(capsys):
+    """#42: scripts/show_tool.py --json with no tool name prints a JSON array of all tools."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "show_tool.py"
+    spec = importlib.util.spec_from_file_location("show_tool_script", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rc = run(mod._run(None, as_json=True))
+    assert rc == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert isinstance(data, list) and len(data) >= 1
+    assert all("name" in item and "inputSchema" in item for item in data)

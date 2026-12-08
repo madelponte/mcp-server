@@ -723,3 +723,63 @@ def test_find_section_stays_within_article_and_deduplicates_div_sections():
     assert "Sidebar advertisement" not in out["text"]
     assert "Copyright footer" not in out["text"]
     assert out["next_heading"] is None
+
+
+def test_web_extract_rejects_uppercase_and_non_http_schemes():
+    """#36: Case-insensitive javascript:/data:/mailto:/file: rejection across links and images."""
+    from tools.web_extract import _external_href, _image_src
+
+    base = "https://example.com/page"
+    for bad in (
+        "JAVASCRIPT:alert(1)",
+        "JavaScript:void(0)",
+        "DATA:text/html,<script>",
+        "MAILTO:a@b.com",
+        "file:///etc/passwd",
+        "vbscript:msgbox(1)",
+    ):
+        assert _external_href(bad, base) is None
+    assert _external_href("HTTPS://other.example/doc", base) == "https://other.example/doc"
+
+    img_soup = _soup('<img src="DATA:image/png;base64,AAA"><img src="JAVASCRIPT:x">')
+    for img in img_soup.find_all("img"):
+        assert _image_src(img, base) is None
+
+    md = _markdown_from_html(
+        '<article><p><a href="JAVASCRIPT:alert(1)">Click</a> and '
+        '<a href="file:///etc/passwd">Secret</a> and '
+        '<a href="/real">Real</a></p></article>',
+        base,
+    )
+    assert "JAVASCRIPT:" not in md
+    assert "file://" not in md
+    assert "Click" in md
+    assert "Secret" in md
+    assert "https://example.com/real" in md
+
+
+def test_page_title_handles_whitespace_comments_and_blank_fallback():
+    """#37: _page_title collapses multiline whitespace, ignores comments, and falls back on blank <title>."""
+    from bs4 import BeautifulSoup, Comment
+
+    assert _page_title(_soup("<title>  Hello\n   World  </title>")) == "Hello World"
+    blank_title = _soup(
+        '<title>   \n  </title><meta property="og:title" content="  OG\n  Fallback  ">'
+    )
+    assert _page_title(blank_title) == "OG Fallback"
+
+    doc = BeautifulSoup("<title>Foo </title>", "lxml")
+    doc.title.append(Comment("ignored"))
+    doc.title.append(" Bar")
+    assert _page_title(doc) == "Foo Bar"
+
+
+def test_heading_anchor_records_avoids_dash_2_collisions():
+    """#37: Duplicate headings alongside a 'Heading 2' sibling must produce strictly unique anchors."""
+    from tools.web_extract import _heading_anchor_records
+
+    html = "<html><body><h2>Foo</h2><h2>Foo 2</h2><h2>Foo</h2><h2>Foo 2</h2></body></html>"
+    records = _heading_anchor_records(_soup(html), "https://example.com/doc")
+    anchors = [rec["anchor"] for rec in records.values()]
+    assert len(anchors) == 4
+    assert len(set(anchors)) == 4

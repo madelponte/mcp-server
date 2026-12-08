@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar, Literal, get_args, get_origin
 
@@ -43,6 +45,16 @@ DEFAULT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+
+
+_VALID_TRANSPORTS = frozenset({"streamable-http", "sse", "stdio"})
+_VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"})
+_BRAVE_FRESHNESS_NONE = frozenset({"", "all", "any", "none", "anytime"})
+_BRAVE_FRESHNESS_VALUES = frozenset({"day", "week", "month", "year", "pd", "pw", "pm", "py"})
+_BRAVE_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*to\s*(\d{4}-\d{2}-\d{2})$")
+_BRAVE_OPTIONAL_DEFAULT = frozenset({"", "default", "auto", "none"})
+_BRAVE_SAFESEARCH_VALUES = frozenset({"off", "moderate", "strict"})
+_BRAVE_THRESHOLD_VALUES = frozenset({"strict", "balanced", "lenient", "disabled"})
 
 
 class ConfigError(RuntimeError):
@@ -228,6 +240,28 @@ class ServerSettings(BaseSection):
         ),
     )
 
+    @field_validator("transport")
+    @classmethod
+    def _validate_transport(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in _VALID_TRANSPORTS:
+            raise ValueError(
+                "must be one of: 'streamable-http', 'sse', or 'stdio'"
+            )
+        return normalized
+
+    @field_validator("log_level")
+    @classmethod
+    def _validate_log_level(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized == "WARN":
+            normalized = "WARNING"
+        if normalized not in _VALID_LOG_LEVELS:
+            raise ValueError(
+                "must be one of: CRITICAL, ERROR, WARNING, INFO, DEBUG"
+            )
+        return normalized
+
     @field_validator("auth_token")
     @classmethod
     def _validate_legacy_token(cls, value: str) -> str:
@@ -317,6 +351,61 @@ class WebSearchSettings(BaseSection):
             "disabled, or blank for Brave's calibrated default."
         ),
     )
+
+    @field_validator("brave_country")
+    @classmethod
+    def _validate_brave_country(cls, value: str) -> str:
+        country = value.strip().upper()
+        if len(country) == 2 and country.isalpha():
+            return country
+        raise ValueError("must be a two-letter country code such as 'US'")
+
+    @field_validator("brave_search_lang")
+    @classmethod
+    def _validate_brave_search_lang(cls, value: str) -> str:
+        language = value.strip().lower()
+        if len(language) >= 2 and all(part.isalpha() for part in language.split("-")):
+            return language
+        raise ValueError("must be a language code such as 'en' or 'zh-hans'")
+
+    @field_validator("brave_freshness")
+    @classmethod
+    def _validate_brave_freshness(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized in _BRAVE_FRESHNESS_NONE or normalized in _BRAVE_FRESHNESS_VALUES:
+            return value.strip()
+        match = _BRAVE_DATE_RANGE_RE.fullmatch(normalized)
+        if match:
+            try:
+                start = date.fromisoformat(match.group(1))
+                end = date.fromisoformat(match.group(2))
+            except ValueError as exc:
+                raise ValueError("must contain valid YYYY-MM-DD calendar dates") from exc
+            if start > end:
+                raise ValueError("start date must not follow end date")
+            return f"{start.isoformat()} to {end.isoformat()}"
+        raise ValueError(
+            "must be blank/all, day/week/month/year (or pd/pw/pm/py), "
+            "or YYYY-MM-DD to YYYY-MM-DD"
+        )
+
+    @field_validator("brave_safesearch")
+    @classmethod
+    def _validate_brave_safesearch(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized in _BRAVE_OPTIONAL_DEFAULT or normalized in _BRAVE_SAFESEARCH_VALUES:
+            return normalized
+        raise ValueError("must be one of: off, moderate, strict, or blank")
+
+    @field_validator("brave_context_threshold_mode")
+    @classmethod
+    def _validate_brave_threshold_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized in _BRAVE_OPTIONAL_DEFAULT or normalized in _BRAVE_THRESHOLD_VALUES:
+            return normalized
+        raise ValueError(
+            "must be one of: strict, balanced, lenient, disabled, or blank"
+        )
     brave_search_count: int = Field(
         20,
         ge=1,
@@ -1162,14 +1251,43 @@ def _build_section(
         raise ConfigError(_format_validation_error(name, exc, path, overrides)) from None
 
 
+_BOOTSTRAP_LOGS: list[tuple[int, str, tuple[Any, ...]]] = []
+
+
+def _emit_log(
+    sink: list[tuple[int, str, tuple[Any, ...]]] | None,
+    level: int,
+    msg: str,
+    *args: Any,
+) -> None:
+    if sink is not None:
+        sink.append((level, msg, args))
+    else:
+        log.log(level, msg, *args)
+
+
+def emit_bootstrap_logs() -> None:
+    """Emit any log records captured during import-time config loading."""
+    while _BOOTSTRAP_LOGS:
+        level, msg, args = _BOOTSTRAP_LOGS.pop(0)
+        log.log(level, msg, *args)
+
+
 def _warn_unknown_keys(
-    data: Mapping[str, Any], cls: type[BaseModel], where: str, path: Path | None
+    data: Mapping[str, Any],
+    cls: type[BaseModel],
+    where: str,
+    path: Path | None,
+    *,
+    _log_sink: list[tuple[int, str, tuple[Any, ...]]] | None = None,
 ) -> None:
     """Warn about unknown keys while preserving upgrade compatibility."""
     fields = cls.model_fields
     for key, value in data.items():
         if key not in fields:
-            log.warning(
+            _emit_log(
+                _log_sink,
+                logging.WARNING,
                 "%s: ignoring unknown setting '%s' in section '%s' (no such "
                 "setting — check the spelling against config.example.yaml)",
                 path,
@@ -1179,7 +1297,7 @@ def _warn_unknown_keys(
             continue
         nested = _nested_model(fields[key].annotation)
         if nested is not None and isinstance(value, Mapping):
-            _warn_unknown_keys(value, nested, f"{where}.{key}", path)
+            _warn_unknown_keys(value, nested, f"{where}.{key}", path, _log_sink=_log_sink)
 
 
 class _ConfigLoader(yaml.SafeLoader):
@@ -1255,7 +1373,10 @@ def resolve_config_path(env: Mapping[str, str] | None = None) -> Path | None:
 
 
 def load_config(
-    path: Path | None = None, *, env: Mapping[str, str] | None = None
+    path: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    _log_sink: list[tuple[int, str, tuple[Any, ...]]] | None = None,
 ) -> AppConfig:
     """Read and validate configuration from YAML plus environment overrides."""
     env = os.environ if env is None else env
@@ -1265,7 +1386,9 @@ def load_config(
 
     for key in raw:
         if key not in SECTIONS:
-            log.warning(
+            _emit_log(
+                _log_sink,
+                logging.WARNING,
                 "%s: ignoring unknown section '%s' (known sections: %s)",
                 path,
                 key,
@@ -1281,30 +1404,37 @@ def load_config(
                 f"values, got {type(section_raw).__name__}"
             )
         # Absent sections still get built: their environment overrides apply.
-        _warn_unknown_keys(section_raw or {}, cls, name, path)
+        _warn_unknown_keys(section_raw or {}, cls, name, path, _log_sink=_log_sink)
         sections[name] = _build_section(name, cls, section_raw, path, env)
     return AppConfig(**sections)
 
 
-def _bootstrap(env: Mapping[str, str] | None = None) -> tuple[AppConfig, Path | None]:
+def _bootstrap(
+    env: Mapping[str, str] | None = None,
+    *,
+    _defer_logs: bool = False,
+) -> tuple[AppConfig, Path | None]:
     env = os.environ if env is None else env
+    sink = _BOOTSTRAP_LOGS if _defer_logs else None
     path = resolve_config_path(env)
     if path is None:
-        log.warning(
+        _emit_log(
+            sink,
+            logging.WARNING,
             "No configuration file found (checked %s and %s); starting on built-in "
             "defaults plus environment overrides. Copy config.example.yaml to "
             "config.yaml to configure providers.",
             CONFIG_PATH_ENV_VAR,
             ", ".join(str(p) for p in candidate_config_paths()),
         )
-    config = load_config(path, env=env)
+    config = load_config(path, env=env, _log_sink=sink)
     if path is not None:
-        log.info("Loaded configuration from %s", path)
+        _emit_log(sink, logging.INFO, "Loaded configuration from %s", path)
     return config, path
 
 
 #: The loaded configuration, and the file it came from (None on pure defaults).
-CONFIG, CONFIG_PATH = _bootstrap()
+CONFIG, CONFIG_PATH = _bootstrap(_defer_logs=True)
 
 # Singletons imported by the tool modules and the server entrypoint.
 tool_settings = CONFIG.tools

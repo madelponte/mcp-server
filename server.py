@@ -24,7 +24,7 @@ from fastmcp import FastMCP
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from auth import BearerAuthMiddleware, BearerToken
-from config import CONFIG_PATH, server_settings, tool_settings
+from config import CONFIG_PATH, emit_bootstrap_logs, server_settings, tool_settings
 from tools import (
     web_search,
     fetch_page,
@@ -55,6 +55,7 @@ def build_server() -> FastMCP:
     # tools pass no secrets on URLs they log themselves.
     for noisy in ("httpx", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    emit_bootstrap_logs()
     log.info(
         "Configuration source: %s",
         CONFIG_PATH if CONFIG_PATH is not None else "built-in defaults plus environment overrides (no config file found)",

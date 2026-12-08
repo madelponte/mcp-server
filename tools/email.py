@@ -422,7 +422,7 @@ def register(mcp: FastMCP) -> None:
         Returns JSON {status, subject, recipients:{to,cc,bcc},
         attempted_recipients, accepted_recipients, refused_recipients,
         invalid_recipients, dropped_recipients, attachments, dropped}.
-        status is "sent", "partial", or "failed".
+        status is "sent" or "partial".
 
         :param subject: The email subject line.
         :param body: The plain-text message body.
@@ -574,6 +574,11 @@ def register(mcp: FastMCP) -> None:
         refused = _format_refused(refused_raw)
         refused_set = {r["address"].lower() for r in refused}
         accepted = [a for a in envelope_recipients if a.lower() not in refused_set]
+        if refused and not accepted:
+            raise ToolError(
+                "All recipients were refused by the server: "
+                + to_json({"refused_recipients": refused})
+            )
         payload: dict = {
             "status": "partial" if refused else "sent",
             "subject": subject,
@@ -603,6 +608,4 @@ def register(mcp: FastMCP) -> None:
                 for e in invalid + duplicate_dropped + not_allowed_dropped + over_limit_dropped
             ],
         }
-        if refused and not accepted:
-            payload["status"] = "failed"
         return structured_result(log, "send_email", payload)

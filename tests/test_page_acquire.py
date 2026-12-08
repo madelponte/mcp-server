@@ -637,9 +637,12 @@ def test_host_failure_table_is_bounded(monkeypatch):
     page_acquire._open_circuits.clear()
     monkeypatch.setattr(page_acquire, "_MAX_TRACKED_HOSTS", 10)
     monkeypatch.setattr(page_acquire.cfg, "circuit_breaker_enabled", True)
+    monkeypatch.setattr(page_acquire.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(page_acquire.cfg, "circuit_breaker_failure_threshold", 1)
     for i in range(50):
         page_acquire._record_browser_failure(f"https://h{i}.test/x")
-    assert len(page_acquire._host_failures) <= 10
+    assert len(page_acquire._host_failures) == 10
+    assert len(page_acquire._open_circuits) <= 10
     page_acquire._host_failures.clear()
     page_acquire._open_circuits.clear()
 
@@ -900,3 +903,42 @@ def test_disabled_flaresolverr_reads_html_in_single_direct_get(monkeypatch):
     assert seen_kwargs[0].get("read_html") is True
     assert out["via"] == "direct"
     assert "Useful body words." in out["text"]
+
+
+def test_circuit_breaker_skips_tracking_without_firecrawl_and_bounds_per_host_urls(
+    monkeypatch, caplog
+):
+    """#38: Without Firecrawl configured, failures aren't tracked/logged; per-host URLs are bounded."""
+    import logging
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "")
+    monkeypatch.setattr(pa.cfg, "circuit_breaker_failure_threshold", 1)
+    with caplog.at_level(logging.WARNING, logger="tools.page_acquire"):
+        pa._record_browser_failure("https://example.com/a")
+    assert pa._host_failures == {}
+    assert pa._open_circuits == {}
+    assert "Opening FlareSolverr circuit" not in caplog.text
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_MAX_TRACKED_URLS_PER_HOST", 5)
+    monkeypatch.setattr(pa.cfg, "circuit_breaker_failure_threshold", 3)
+    for i in range(20):
+        pa._record_browser_failure(f"https://busy.example/p/{i}")
+    assert len(pa._host_failures["busy.example"]) == 5
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://old.reddit.com/r/python/",
+        "https://np.reddit.com/r/python/comments/abc/t/",
+        "https://m.reddit.com/r/python/",
+        "https://redd.it/abc",
+    ],
+)
+def test_firecrawl_excludes_all_reddit_subdomains(monkeypatch, url):
+    """#40: Firecrawl exclusion must cover old/np/m.reddit.com and redd.it, not just www."""
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    fetched, error = run(pa._firecrawl(url))
+    assert fetched is None
+    assert error == "Firecrawl does not support Reddit"

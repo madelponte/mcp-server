@@ -517,3 +517,25 @@ def test_build_message_omits_blank_to_header_when_to_is_empty():
     )
     assert "To" not in msg
     assert msg["Cc"] == "cc@example.com"
+
+
+def test_send_email_raises_tool_error_if_all_recipients_refused_in_return_map(
+    monkeypatch, tool_fns
+):
+    """#42: Even if _send returns all recipients refused without raising, send_email raises ToolError."""
+    monkeypatch.setattr(email_mod.cfg, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(email_mod.cfg, "from_address", "bot@example.com")
+    monkeypatch.setattr(email_mod.cfg, "allowed_recipients", "")
+    monkeypatch.setattr(
+        email_mod,
+        "_send",
+        lambda msg, rcpts: {rcpts[0]: (550, b"user unknown")},
+    )
+    with pytest.raises(ToolError, match="All recipients were refused"):
+        run(
+            tool_fns["send_email"](
+                recipients=["nobody@example.com"],
+                subject="Hi",
+                body="Test",
+            )
+        )
