@@ -514,6 +514,11 @@ def test_ip_of_unwraps_ipv4_mapped_ipv6():
     assert str(ip) == "169.254.169.254"
 
 
+def test_ip_of_unwraps_nat64_well_known_prefix():
+    assert str(_ip_of("64:ff9b::169.254.169.254")) == "169.254.169.254"
+    assert str(_ip_of("64:ff9b::8.8.8.8")) == "8.8.8.8"
+
+
 def test_ip_of_strips_scope_id():
     ip = _ip_of("fe80::1%eth0")
     assert ip is not None
@@ -550,6 +555,25 @@ def test_allowlisted_net_not_blocked():
 
     net = ipaddress.ip_network("10.0.0.0/8")
     assert _addr_is_blocked("10.1.2.3", (net,)) is False
+    assert _addr_is_blocked("64:ff9b::10.1.2.3", (net,)) is False
+
+
+def test_nat64_ipv4_compatible_and_multicast_blocked():
+    # NAT64-embedded private/metadata IPv4 must be blocked, while NAT64-embedded
+    # public IPv4 remains reachable on DNS64/NAT64 networks.
+    assert _addr_is_blocked("64:ff9b::169.254.169.254") is True
+    assert _addr_is_blocked("64:ff9b::10.0.0.1") is True
+    assert _addr_is_blocked("64:ff9b::8.8.8.8") is False
+    # Deprecated IPv4-compatible IPv6 (reserved) must be blocked.
+    assert _addr_is_blocked("::127.0.0.1") is True
+    assert _addr_is_blocked("::169.254.169.254") is True
+    # IPv4 and IPv6 multicast must be blocked.
+    assert _addr_is_blocked("224.0.0.1") is True
+    assert _addr_is_blocked("239.255.255.250") is True
+    assert _addr_is_blocked("ff02::1") is True
+    assert _addr_is_blocked("ff0e::1") is True
+    # Global unicast IPv6 remains allowed.
+    assert _addr_is_blocked("2606:4700:4700::1111") is False
 
 
 # --------------------------- _assert_url_allowed (async) ---------------------------
@@ -569,6 +593,40 @@ def test_assert_url_rejects_no_host(monkeypatch):
     _clear_allowlist(monkeypatch)
     with pytest.raises(SSRFError):
         run(_assert_url_allowed("http:///nohost"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        r"http://169.254.169.254\@example.com/",
+        r"http://169.254.169.254\latest\meta-data\@example.com/",
+        r"https://example.com\path",
+        "http://169.254.169.254\t@example.com/",
+        "http://169.254.169.254\n@example.com/",
+        "https://example.com/a\r\nb",
+        "http://169.254.169.254 @example.com/",
+        "http://user@169.254.169.254@example.com/",
+        "http://[::1/",
+        "http://example.com:99999/",
+    ],
+)
+def test_assert_url_rejects_ambiguous_or_malformed_authority(monkeypatch, url):
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        web_fetch.socket, "getaddrinfo",
+        lambda host, port: [(socket.AF_INET, None, None, "", ("93.184.216.34", 0))],
+    )
+    with pytest.raises(SSRFError):
+        run(_assert_url_allowed(url))
+
+
+def test_assert_url_allows_backslash_in_query(monkeypatch):
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        web_fetch.socket, "getaddrinfo",
+        lambda host, port: [(socket.AF_INET, None, None, "", ("93.184.216.34", 0))],
+    )
+    run(_assert_url_allowed(r"https://example.com/search?q=a\b"))
 
 
 def test_assert_url_allows_public_host(monkeypatch):
@@ -702,18 +760,71 @@ def test_firecrawl_discards_body_when_metadata_url_is_private(monkeypatch, patch
 
 
 def test_assert_peer_allowed_blocks_private_connect(monkeypatch):
+    """httpcore streams expose the connected peer via 'server_addr', not 'peername'."""
     _clear_allowlist(monkeypatch)
 
-    class _Stream:
+    class _HttpcoreStream:
         def get_extra_info(self, name):
-            assert name == "peername"
-            return ("169.254.169.254", 80)
+            if name == "server_addr":
+                return ("169.254.169.254", 80)
+            return None
 
     class _Resp:
-        extensions = {"network_stream": _Stream()}
+        extensions = {"network_stream": _HttpcoreStream()}
 
     with pytest.raises(SSRFError, match="connected to non-public"):
         web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
+
+
+def test_assert_peer_allowed_blocks_private_connect_via_anyio_stream(monkeypatch):
+    """Verify against httpcore's real AnyIOStream.get_extra_info key contract."""
+    import anyio.abc
+    from httpcore._backends.anyio import AnyIOStream
+
+    _clear_allowlist(monkeypatch)
+
+    class _FakeAnyioSocketStream:
+        def extra(self, attribute, default=None):
+            if attribute is anyio.abc.SocketAttribute.remote_address:
+                return ("169.254.169.254", 80)
+            return default
+
+    class _Resp:
+        extensions = {"network_stream": AnyIOStream(_FakeAnyioSocketStream())}
+
+    with pytest.raises(SSRFError, match="connected to non-public"):
+        web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
+
+
+def test_assert_peer_allowed_falls_back_to_peername(monkeypatch):
+    _clear_allowlist(monkeypatch)
+
+    class _LegacyStream:
+        def get_extra_info(self, name):
+            if name == "peername":
+                return ("127.0.0.1", 8080)
+            return None
+
+    class _Resp:
+        extensions = {"network_stream": _LegacyStream()}
+
+    with pytest.raises(SSRFError, match="connected to non-public"):
+        web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
+
+
+def test_assert_peer_allowed_allows_public_connect(monkeypatch):
+    _clear_allowlist(monkeypatch)
+
+    class _HttpcoreStream:
+        def get_extra_info(self, name):
+            if name == "server_addr":
+                return ("93.184.216.34", 443)
+            return None
+
+    class _Resp:
+        extensions = {"network_stream": _HttpcoreStream()}
+
+    web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
 
 
 def test_assert_peer_allowed_skips_missing_peer(monkeypatch):

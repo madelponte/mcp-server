@@ -554,26 +554,34 @@ def _parse_allowlist(raw: str) -> tuple[frozenset[str], tuple[Any, ...]]:
     return frozenset(hosts), tuple(nets)
 
 
+# RFC 6052 Well-Known Prefix used by NAT64/DNS64 to embed IPv4 addresses in IPv6.
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def _ip_of(addr: str):
     """Parse a resolved address into an ip_address, unwrapping IPv4-mapped IPv6
-    (e.g. ::ffff:169.254.169.254) so the v4 rules apply. None if unparseable."""
+    (e.g. ::ffff:169.254.169.254) and NAT64 well-known-prefix addresses
+    (e.g. 64:ff9b::169.254.169.254) so IPv4 rules apply. None if unparseable."""
     try:
         ip = ipaddress.ip_address(addr.split("%")[0])  # drop any IPv6 scope id
     except ValueError:
         return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return ip
 
 
 def _addr_is_blocked(addr: str, allowed_nets: tuple = ()) -> bool:
-    """True if `addr` is not a globally-routable public IP (loopback, private,
-    link-local, reserved, CGNAT, …) and not covered by an allowlisted network —
-    or unparseable, in which case refuse."""
+    """True if `addr` is not a globally-routable unicast public IP (loopback,
+    private, link-local, multicast, reserved, CGNAT, …) and not covered by an
+    allowlisted network — or unparseable, in which case refuse."""
     ip = _ip_of(addr)
     if ip is None:
         return True
-    if ip.is_global:
+    if ip.is_global and not ip.is_multicast and not ip.is_reserved:
         return False
     return not any(ip.version == n.version and ip in n for n in allowed_nets)
 
@@ -582,9 +590,26 @@ async def _assert_url_allowed(url: str) -> None:
     """Raise SSRFError unless `url` is http(s) and its host is allowed: either
     explicitly allowlisted, or resolving only to public addresses. Resolution is
     offloaded so the event loop isn't blocked."""
-    parsed = urlparse(url)
+    # Reject ASCII control characters before urlparse, because Python's urlparse
+    # silently strips \t/\r/\n while browser providers receive the raw URL.
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise SSRFError(f"Refusing URL with control characters: {url!r}")
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise SSRFError(f"Refusing malformed URL {url!r}: {exc}") from exc
     if parsed.scheme not in ("http", "https"):
         raise SSRFError(f"Refusing non-http(s) URL: {url!r}")
+    # Reject parser-differential characters in the authority: WHATWG URL parsers
+    # (Chromium/FlareSolverr, Node/Firecrawl) treat '\' as '/', which can turn
+    # 'http://169.254.169.254\@example.com/' into a fetch to 169.254.169.254.
+    if (
+        "\\" in parsed.netloc
+        or any(ch.isspace() for ch in parsed.netloc)
+        or parsed.netloc.count("@") > 1
+    ):
+        raise SSRFError(f"Refusing URL with ambiguous authority: {url!r}")
     host = parsed.hostname or ""
     if not host:
         raise SSRFError(f"Refusing URL with no host: {url!r}")
@@ -632,12 +657,17 @@ def _peer_ip(resp: httpx.Response) -> str | None:
     getter = getattr(stream, "get_extra_info", None)
     if getter is None:
         return None
-    try:
-        extra = getter("peername")
-    except Exception:
-        return None
-    if isinstance(extra, tuple) and extra:
-        return str(extra[0])
+    # httpcore's AnyIOStream / SyncStream / TLSinTLSStream expose the remote
+    # endpoint via "server_addr"; fall back to "peername" for custom transports.
+    for key in ("server_addr", "peername"):
+        try:
+            extra = getter(key)
+        except Exception:
+            continue
+        if isinstance(extra, tuple) and extra and extra[0]:
+            return str(extra[0])
+        if isinstance(extra, str) and extra:
+            return extra
     return None
 
 
