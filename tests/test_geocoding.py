@@ -65,6 +65,21 @@ def test_build_filters_strips_injection_chars():
 def test_build_filters_empty_returns_empty():
     assert _build_filters("") == []
     assert _build_filters('"\\') == []
+    assert _build_filters("\n\r\t") == []
+
+
+def test_build_filters_double_escapes_overpass_regex_metacharacters():
+    # Overpass QL unescapes string literals before passing the regex to POSIX ERE,
+    # so ERE metacharacters need double backslashes while spaces stay literal.
+    out = _build_filters(".*")
+    assert out == [f'["name"~"\\\\.\\\\*",i]["{key}"]' for key in _NAME_SEARCH_KEYS]
+    out2 = _build_filters("AT&T (Main) + Co.")
+    assert out2[0] == '["name"~"AT&T \\\\(Main\\\\) \\\\+ Co\\\\.",i]["amenity"]'
+
+
+def test_build_filters_strips_newlines_and_control_chars():
+    out = _build_filters("Joe's\nRoasters\r\t")
+    assert out == [f'["name"~"Joe\'s Roasters",i]["{key}"]' for key in _NAME_SEARCH_KEYS]
 
 
 # --------------------------- _haversine_m ---------------------------
@@ -213,8 +228,26 @@ def test_parse_coordinates_plain_text():
 def test_parse_coordinates_map_urls():
     apple = "https://maps.apple.com/place?ll=45.515118%2C-122.679485"
     osm = "https://openstreetmap.org/#map=18/45.5044526/-122.5494963"
+    gmaps = "https://www.google.com/maps/place/Portland/@45.515118,-122.679485,15z"
     assert _parse_coordinates(apple) == (45.515118, -122.679485)
     assert _parse_coordinates(osm) == (45.5044526, -122.5494963)
+    assert _parse_coordinates(gmaps) == (45.515118, -122.679485)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "2/15 Collins St, Melbourne",
+        "Unit 5, 100 Broadway, New York",
+        "75 001 Paris, France",
+        "Apt 4, 12 Main St, Boston",
+        "10/20 High Street, London",
+        "Route 66, 100 Main St",
+        "https://maps.apple.com/?ll=https://maps.apple.com/?ll=45.5,-122.6",
+    ],
+)
+def test_parse_coordinates_ignores_street_addresses_and_nested_urls(address):
+    assert _parse_coordinates(address) is None
 
 
 def test_parse_coordinates_rejects_invalid_ranges():
@@ -747,3 +780,111 @@ def test_find_nearby_places_name_search_query_is_key_constrained(monkeypatch, to
     assert '["name"~"Starbucks",i](' not in ql  # never name-only, then `(around:`
     for key in geo._NAME_SEARCH_KEYS:
         assert f'["name"~"Starbucks",i]["{key}"]' in ql
+
+
+@pytest.mark.parametrize(
+    "brand",
+    ["Barbecue", "Barnes & Noble", "Publix", "Warby Parker", "Velvet Taco", "Oatmeal", "Small plates"],
+)
+def test_build_filters_uses_word_boundaries_not_substrings(brand):
+    """#26: Brand names containing short category substrings fall back to name search."""
+    filters = geo._build_filters(brand)
+    assert all('"name"~' in f for f in filters), f"{brand!r} was hijacked: {filters}"
+
+
+@pytest.mark.parametrize(
+    "plural, expected",
+    [
+        ("bars", '["amenity"="bar"]'),
+        ("cafes", '["amenity"="cafe"]'),
+        ("pharmacies", '["amenity"="pharmacy"]'),
+        ("gas stations", '["amenity"="fuel"]'),
+        ("churches", '["amenity"="place_of_worship"]["religion"="christian"]'),
+    ],
+)
+def test_build_filters_still_matches_plural_categories(plural, expected):
+    assert expected in geo._build_filters(plural)
+
+
+def test_find_nearby_places_degrades_gracefully_when_nearby_towns_fails(monkeypatch, tool_fns):
+    """#26: A failure in the secondary _nearby_towns Overpass query must not discard POIs."""
+    import json as _json
+
+    async def fake_overpass(query_ql):
+        return [{"type": "node", "lat": 45.001, "lon": -122.001, "tags": {"name": "Bean Co", "amenity": "cafe"}}]
+
+    async def failing_towns(*args, **kwargs):
+        raise ToolError("Overpass timed out")
+
+    monkeypatch.setattr(geo, "_overpass", fake_overpass)
+    monkeypatch.setattr(geo, "_nearby_towns", failing_towns)
+    out = _json.loads(run(tool_fns["find_nearby_places"](category="cafe", latitude=45.0, longitude=-122.0)))
+    assert out["count"] == 1
+    assert out["results"][0]["name"] == "Bean Co"
+    assert out["nearby_towns"] == []
+
+
+def test_geocoding_edge_cases_haversine_zero_coords_nearby_towns_and_osm_precedence(
+    monkeypatch, tool_fns
+):
+    """#42: Antipodal haversine, 0.0 coords, exact nearby-town exclusion, and OSM URL precedence."""
+    import json as _json
+    import math
+
+    # Antipodal points must not trigger math domain error in asin.
+    dist = geo._haversine_m(0.0, 0.0, 0.0, 180.0)
+    assert math.isfinite(dist) and dist > 20_000_000
+
+    # 0.0 coords returned by Nominatim must not fall back to input lat/lon.
+    async def fake_nominatim_get_json(path, params, **kwargs):
+        return {
+            "lat": "0.0",
+            "lon": "0.0",
+            "display_name": "Null Island",
+            "address": {},
+        }
+
+    monkeypatch.setattr(geo, "_nominatim_get_json", fake_nominatim_get_json)
+    monkeypatch.setattr(geo, "_cache", geo.TTLCache(0, 8))
+    rev = run(geo._reverse_geocode(0.1, 0.2))
+    assert rev["latitude"] == 0.0
+    assert rev["longitude"] == 0.0
+
+    # Exact component matching in _nearby_towns keeps "Sacramento" near "West Sacramento".
+    async def fake_overpass(query_ql):
+        return [
+            {"type": "node", "lat": 38.58, "lon": -121.49, "tags": {"name": "Sacramento", "place": "city"}},
+            {"type": "node", "lat": 38.58, "lon": -121.53, "tags": {"name": "West Sacramento", "place": "city"}},
+        ]
+
+    monkeypatch.setattr(geo, "_overpass", fake_overpass)
+    towns = run(geo._nearby_towns(38.58, -121.53, 5, "West Sacramento, Yolo County, California"))
+    names = [t["name"] for t in towns]
+    assert "Sacramento" in names
+    assert "West Sacramento" not in names
+
+    # OSM object URL with #map=lat/lon must resolve the OSM object, not just viewport coords.
+    called = []
+
+    async def fake_lookup_osm_object(osm_type, osm_id, detailed=False):
+        called.append((osm_type, osm_id))
+        return {
+            "name": "Target Way",
+            "latitude": 45.515,
+            "longitude": -122.678,
+            "class": "building",
+            "type": "yes",
+            "address": {},
+        }
+
+    monkeypatch.setattr(geo, "_lookup_osm_object", fake_lookup_osm_object)
+    out = _json.loads(
+        run(
+            tool_fns["find_nearby_places"](
+                near="https://www.openstreetmap.org/way/12345#map=18/45.5152/-122.6784",
+                place_details=True,
+            )
+        )
+    )
+    assert called == [("W", "12345")]
+    assert out["place"]["name"] == "Target Way"

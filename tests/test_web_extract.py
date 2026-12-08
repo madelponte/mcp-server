@@ -624,3 +624,162 @@ def test_find_section_empty_query_returns_none():
 
 def test_find_section_no_headings_returns_none():
     assert _find_section(_soup("<p>no headings here</p>"), "anything") is None
+
+
+def test_deeply_nested_jsonld_does_not_raise_recursion_error():
+    """#20: Deeply nested JSON-LD arrays (~1,500 deep) must not crash with RecursionError."""
+    depth = 1500
+    raw = ("[" * depth) + '{"@type":"Article","description":"deep"}' + ("]" * depth)
+    html = (
+        f'<html><head><script type="application/ld+json">{raw}</script></head>'
+        "<body><article><h1>Title</h1><p>Body text.</p></article></body></html>"
+    )
+    out = _structured_from_html(html, "https://example.com/deep")
+    assert out["url"] == "https://example.com/deep"
+    assert _markdown_from_html(html, "https://example.com/deep")
+
+
+def test_heading_text_ignores_comments_and_hidden_tags():
+    """#21: Comments and <script>/<style>/<noscript>/<template>/<svg> inside headings are skipped."""
+    html = (
+        "<html><body><article>"
+        "<h2><!-- react-text: 1 -->Overview<!-- /react-text -->"
+        "<script>var hidden=1;</script>"
+        "<style>.x{color:red}</style>"
+        "<noscript>No JS</noscript>"
+        "<template>Template Text</template>"
+        "<svg><title>Icon Title</title></svg>"
+        "</h2>"
+        "<p>Section body.</p>"
+        "</article></body></html>"
+    )
+    soup = _soup(html)
+    outline = _headings_outline(soup, base_url="https://example.com/page")
+    assert outline[0]["text"] == "Overview"
+    section = _find_section(soup, "Overview", "https://example.com/page")
+    assert section is not None
+    assert section["matched_heading"] == "Overview"
+
+
+def test_markdown_resolves_citations_targeting_aside_or_footer_footnotes():
+    """#22: Footnote id_map must resolve citations inside <aside>/<footer> before decomposing them."""
+    html = (
+        "<html><body>"
+        "<article><p>A verified fact<a class='citation' href='#fn-1'>[1]</a>.</p></article>"
+        "<aside><ol><li id='fn-1'><a href='https://source.example/paper'>Source Paper</a></li></ol></aside>"
+        "<footer><ol><li id='fn-2'><a href='https://other.example/doc'>Footer Ref</a></li></ol></footer>"
+        "</body></html>"
+    )
+    md = _markdown_from_html(html, "https://news.example/article")
+    assert "https://source.example/paper" in md
+    assert "Source Paper" not in md  # aside was still removed from body
+
+    html_footer = (
+        "<html><body>"
+        "<article><p>Second fact<a class='citation' href='#fn-2'>[2]</a>.</p></article>"
+        "<footer><ol><li id='fn-2'><a href='https://other.example/doc'>Footer Ref</a></li></ol></footer>"
+        "</body></html>"
+    )
+    md_footer = _markdown_from_html(html_footer, "https://news.example/article")
+    assert "https://other.example/doc" in md_footer
+
+
+def test_noscript_and_template_images_are_ignored_before_image_replacement():
+    """#22: Lazy-loaded <noscript>/<img> fallbacks must not duplicate images or consume max_images."""
+    html = (
+        "<html><body><article>"
+        "<figure>"
+        '<img src="https://example.com/hero.jpg" alt="Hero photo" width="800" height="600">'
+        '<noscript><img src="https://example.com/hero.jpg" alt="Hero photo" width="800" height="600"></noscript>'
+        '<template><img src="https://example.com/tpl.jpg" alt="Template photo" width="800" height="600"></template>'
+        "</figure>"
+        '<figure><img src="https://example.com/second.jpg" alt="Second photo" width="800" height="600"></figure>'
+        "</article></body></html>"
+    )
+    md = _markdown_from_html(html, "https://example.com/post", max_images=2)
+    assert md.count("Hero photo") == 1
+    assert "Second photo" in md
+    assert "Template photo" not in md
+
+
+def test_find_section_stays_within_article_and_deduplicates_div_sections():
+    """#22: Last section stops at </article> and <div>-based sections don't duplicate nested text."""
+    html = (
+        "<html><body>"
+        "<article>"
+        "<h2>Pricing</h2>"
+        "<div class='pricing'>"
+        "  <div class='tier'><span>Basic</span> <strong>$10/mo</strong></div>"
+        "  <div class='tier'><span>Pro</span> <strong>$30/mo</strong></div>"
+        "</div>"
+        "</article>"
+        "<aside><h2>Related Links</h2><p>Sidebar advertisement text</p></aside>"
+        "<footer><p>Copyright footer text</p></footer>"
+        "</body></html>"
+    )
+    out = _find_section(_soup(html), "Pricing", "https://example.com/pricing")
+    assert out is not None
+    assert out["text"] == "Basic $10/mo\n\nPro $30/mo"
+    assert "Sidebar advertisement" not in out["text"]
+    assert "Copyright footer" not in out["text"]
+    assert out["next_heading"] is None
+
+
+def test_web_extract_rejects_uppercase_and_non_http_schemes():
+    """#36: Case-insensitive javascript:/data:/mailto:/file: rejection across links and images."""
+    from tools.web_extract import _external_href, _image_src
+
+    base = "https://example.com/page"
+    for bad in (
+        "JAVASCRIPT:alert(1)",
+        "JavaScript:void(0)",
+        "DATA:text/html,<script>",
+        "MAILTO:a@b.com",
+        "file:///etc/passwd",
+        "vbscript:msgbox(1)",
+    ):
+        assert _external_href(bad, base) is None
+    assert _external_href("HTTPS://other.example/doc", base) == "https://other.example/doc"
+
+    img_soup = _soup('<img src="DATA:image/png;base64,AAA"><img src="JAVASCRIPT:x">')
+    for img in img_soup.find_all("img"):
+        assert _image_src(img, base) is None
+
+    md = _markdown_from_html(
+        '<article><p><a href="JAVASCRIPT:alert(1)">Click</a> and '
+        '<a href="file:///etc/passwd">Secret</a> and '
+        '<a href="/real">Real</a></p></article>',
+        base,
+    )
+    assert "JAVASCRIPT:" not in md
+    assert "file://" not in md
+    assert "Click" in md
+    assert "Secret" in md
+    assert "https://example.com/real" in md
+
+
+def test_page_title_handles_whitespace_comments_and_blank_fallback():
+    """#37: _page_title collapses multiline whitespace, ignores comments, and falls back on blank <title>."""
+    from bs4 import BeautifulSoup, Comment
+
+    assert _page_title(_soup("<title>  Hello\n   World  </title>")) == "Hello World"
+    blank_title = _soup(
+        '<title>   \n  </title><meta property="og:title" content="  OG\n  Fallback  ">'
+    )
+    assert _page_title(blank_title) == "OG Fallback"
+
+    doc = BeautifulSoup("<title>Foo </title>", "lxml")
+    doc.title.append(Comment("ignored"))
+    doc.title.append(" Bar")
+    assert _page_title(doc) == "Foo Bar"
+
+
+def test_heading_anchor_records_avoids_dash_2_collisions():
+    """#37: Duplicate headings alongside a 'Heading 2' sibling must produce strictly unique anchors."""
+    from tools.web_extract import _heading_anchor_records
+
+    html = "<html><body><h2>Foo</h2><h2>Foo 2</h2><h2>Foo</h2><h2>Foo 2</h2></body></html>"
+    records = _heading_anchor_records(_soup(html), "https://example.com/doc")
+    anchors = [rec["anchor"] for rec in records.values()]
+    assert len(anchors) == 4
+    assert len(set(anchors)) == 4

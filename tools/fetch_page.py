@@ -37,7 +37,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from pydantic import Field
 
-from config import web_search_settings as cfg, server_settings
+from config import web_search_settings as cfg, server_settings, youtube_settings
 from .output_schemas import FETCH_PAGE_OUTPUT_SCHEMA
 from .serialize import to_json, log_call, debug_enabled, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
@@ -127,7 +127,8 @@ def _fetch_page_desc(prefix: str) -> str:
         "parallel and filtered before returning the needed content to the model. "
         "Use it to read an " + prefix + "search_web result in depth, or to read "
         "documents (PDF/Word/Excel/RTF/EPUB).\n\n"
-        "Returns JSON {url,format,provenance?,content,anchor?,citation_url?,query?,"
+        "Returns JSON {url,original_url?,status?,content_type?,via?,format,content,"
+        "anchor?,citation_url?,query?,"
         "match_count?,match_metadata?,matching_toc?,sections?,truncated?,offset?,"
         "continuation_anchor?,next_offset?,"
         "content_length?,content_format?,note?} "
@@ -157,6 +158,13 @@ _NARROW_HINT = (
     "keyword/phrase or regex — returns only the matching passages) or `section=` "
     "(a heading — returns only that section)."
 )
+_QUERY_NARROW_HINT = (
+    " To jump straight to the relevant part instead, retry with `query=` (a "
+    "keyword/phrase or regex — returns only the matching passages)."
+)
+_SECTION_NARROW_HINT = (
+    " To narrow the scope to one heading instead, retry with `section=`."
+)
 _CITATION_ANCHOR_RE = re.compile(r"\{#([^{}\s]+)\}")
 
 
@@ -165,8 +173,21 @@ def _join_note(existing: str | None, extra: str) -> str:
     return f"{existing} {extra}" if existing else extra
 
 
+def _youtube_page_limit() -> int:
+    """Effective character cap for YouTube transcripts (honors both settings)."""
+    caps = [c for c in (cfg.max_page_chars, youtube_settings.max_characters) if c > 0]
+    return min(caps) if caps else 0
+
+
 def _set_content(
-    payload: dict, content: str, *, hint: bool = True, offset: int = 0
+    payload: dict,
+    content: str,
+    *,
+    hint: bool = True,
+    suggest_query: bool | None = None,
+    suggest_section: bool | None = None,
+    offset: int = 0,
+    max_chars: int | None = None,
 ) -> None:
     """Slice `content` from `offset`, trim to the page-size cap, store on `payload`.
 
@@ -176,9 +197,9 @@ def _set_content(
     here. When trimming actually dropped text, set ``payload["truncated"] = True``,
     ``payload["next_offset"]`` to where the next chunk begins, and
     ``payload["content_length"]`` to the full content's size in characters; also fold
-    the offset hint into ``payload["note"]``. When `hint`, additionally add the
-    `query=`/`section=` narrowing hint — those can't narrow some formats (e.g.
-    JSON), so `hint` is False there, but `offset=` still works.
+    the offset hint into ``payload["note"]``. When `hint` (or explicit
+    `suggest_query`/`suggest_section`) is set, additionally add the applicable
+    narrowing hints without suggesting parameters that are unsupported or already set.
     """
     total = len(content)
     start = offset if offset > 0 else 0
@@ -192,8 +213,9 @@ def _set_content(
         )
         return
 
+    limit = cfg.max_page_chars if max_chars is None else max_chars
     body = content[start:] if start else content
-    trimmed, truncated = _trim_flagged(body, cfg.max_page_chars)
+    trimmed, truncated = _trim_flagged(body, limit)
     payload["content"] = trimmed
     if start:
         payload["offset"] = start
@@ -202,11 +224,17 @@ def _set_content(
             payload["continuation_anchor"] = anchors[-1].group(1)
     if truncated:
         payload["truncated"] = True
-        payload["next_offset"] = start + cfg.max_page_chars
+        payload["next_offset"] = start + limit
         payload["content_length"] = total
         payload["note"] = _join_note(payload.get("note"), _OFFSET_HINT)
-        if hint:
+        want_query = hint if suggest_query is None else suggest_query
+        want_section = hint if suggest_section is None else suggest_section
+        if want_query and want_section:
             payload["note"] = payload["note"] + _NARROW_HINT
+        elif want_query:
+            payload["note"] = payload["note"] + _QUERY_NARROW_HINT
+        elif want_section:
+            payload["note"] = payload["note"] + _SECTION_NARROW_HINT
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +284,7 @@ def _resolve_query_control(
     minimum: int,
 ) -> int:
     """Resolve a model-requested query control against its safe configured cap."""
-    value = default if requested is None else requested
+    value = default if requested is None or isinstance(requested, bool) else requested
     try:
         value = int(value)
     except (TypeError, ValueError):
@@ -417,19 +445,22 @@ def _extract_matches(
             and heading_key == bounds[-1]["heading_key"]
         ):
             bounds[-1]["end"] = max(bounds[-1]["end"], end)
+            bounds[-1]["match_idxs"].append(idx)
         else:
-            bounds.append({"start": start, "end": end, "heading_key": heading_key})
+            bounds.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "heading_key": heading_key,
+                    "match_idxs": [idx],
+                }
+            )
 
     windows = []
     for bound in bounds[:max_windows]:
         start = bound["start"]
         end = bound["end"]
-        window_heading_key = bound["heading_key"]
-        window_match_idxs = []
-        for idx in match_idxs:
-            match_heading_key = _heading_key(match_headings[idx])
-            if start <= idx <= end and match_heading_key == window_heading_key:
-                window_match_idxs.append(idx)
+        window_match_idxs = bound["match_idxs"]
         first_match = window_match_idxs[0]
         heading = match_headings[first_match]
         lines = segments[start : end + 1]
@@ -663,28 +694,52 @@ def _render_text_mode(
     )
 
 
-def _parse_section(html: str, section: str, base_url: str = "") -> tuple[str | None, dict | None, list[str]]:
+def _soup_is_contentless(soup: BeautifulSoup) -> bool:
+    """Check whether an already-parsed soup lacks any readable words, without markdownify."""
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
+        t.decompose()
+    return _is_contentless(root.get_text(" ", strip=True))
+
+
+def _parse_section(
+    html: str, section: str, base_url: str = ""
+) -> tuple[str | None, dict | None, list[str], dict[str, dict], bool]:
     """Parse page HTML once for section mode.
 
-    Returns ``(title, section_data, available_headings)``. ``section_data`` is the
-    `_find_section` result (or None when the heading wasn't found, in which case
-    ``available_headings`` lists the page's headings for the error message).
-    `base_url` is threaded to `_find_section` so the section's reference/citation
-    links resolve to followable URLs. CPU-bound — offload via the caller.
+    Returns ``(title, section_data, available_headings, heading_lookup, is_contentless)``.
+    ``section_data`` is the `_find_section` result (or None when the heading wasn't
+    found, in which case ``available_headings`` lists the page's headings for the
+    error message). `base_url` is threaded to `_find_section` so the section's
+    reference/citation links resolve to followable URLs. CPU-bound — offload via
+    the caller.
     """
     soup = BeautifulSoup(html, "lxml")
     title = _page_title(soup)
+    anchor_records = _heading_anchor_records(soup, base_url)
+    heading_lookup = {
+        record["anchor"]: dict(record)
+        for record in anchor_records.values()
+    }
     section_data = _find_section(
-        soup, section, base_url, cfg.max_image_descriptions
+        soup,
+        section,
+        base_url,
+        cfg.max_image_descriptions,
+        anchor_records=anchor_records,
     )
     if section_data is not None:
-        return title, section_data, []
+        is_contentless = (
+            _is_contentless(section_data["text"]) and _soup_is_contentless(soup)
+        )
+        return title, section_data, [], heading_lookup, is_contentless
     available = [
         h.get_text(" ", strip=True)
         for h in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"])
     ]
     available = [a for a in (a.strip() for a in available) if a][: cfg.max_enrich_headings]
-    return title, None, available
+    is_contentless = _soup_is_contentless(soup)
+    return title, None, available, heading_lookup, is_contentless
 
 
 # A run of two or more letters — i.e. an actual word. A rendered body without
@@ -748,6 +803,394 @@ def _unsupported_media_error(
 
 
 
+async def _fetch_youtube_payload(
+    url: str,
+    *,
+    query: str | None,
+    offset: int,
+    max_matches: int,
+    context_lines: int,
+    include_match_toc: bool,
+) -> dict:
+    """Build a fetch_page payload for a YouTube video transcript."""
+    # Force timestamps on when filtering so each matched caption line carries
+    # the [M:SS] marker the caller is usually after.
+    transcript = await fetch_transcript(url, force_timestamps=bool(query))
+    payload = {
+        "url": url,
+        **_provenance(url, url, 200, None, None),
+        "format": "youtube_transcript",
+    }
+    yt_limit = _youtube_page_limit()
+    if query:
+        # Keep the metadata header (video id/language/source) for context and
+        # filter only the transcript body that follows the "---" rule.
+        header, sep, body = transcript.partition("\n---\n")
+        qres = await _query_payload(
+            body or transcript,
+            query,
+            url,
+            kind="transcript segment",
+            max_matches=max_matches,
+            context_lines=context_lines,
+            include_match_toc=include_match_toc,
+        )
+        filtered = f"{header}{sep}{qres.pop('content')}" if sep else qres.pop("content")
+        payload.update(qres)
+        _set_content(payload, filtered, offset=offset, hint=False, max_chars=yt_limit)
+    else:
+        _set_content(payload, transcript, offset=offset, hint=False, max_chars=yt_limit)
+        if payload.get("truncated"):
+            payload["note"] = _join_note(
+                payload.get("note"),
+                "To jump straight to relevant transcript lines instead, retry with `query=`.",
+            )
+    return payload
+
+
+async def _fetch_reddit_payload(
+    url: str,
+    *,
+    query: str | None,
+    offset: int,
+    max_matches: int,
+    context_lines: int,
+    include_match_toc: bool,
+) -> dict:
+    """Acquire and format a Reddit post or listing payload."""
+    try:
+        fetched, compact, reddit_source, reddit_trace = await acquire_reddit(url)
+    except RedditPostDeletedError as exc:
+        raise ToolError(f"{url}: {exc}")
+    except Exception as exc:
+        detail = _redact_backend_secrets(exc, cfg.reddit_client_secret)
+        raise ToolError(f"Fetch failed for {url}: {detail}")
+
+    source_url = reddit_source_url(url, reddit_source, fetched)
+    status = fetched.get("status")
+    ctype = (fetched.get("content_type") or "").lower()
+    payload = {
+        "url": source_url,
+        **_provenance(url, source_url, status, ctype, fetched.get("via")),
+        "format": "json",
+    }
+    if query:
+        # Search a readable rendering (one heading per post/comment/item)
+        # rather than the single-line JSON, so matches are extractive windows
+        # that name the comment they came from.
+        searchable, heading_lookup, match_segments = await anyio.to_thread.run_sync(
+            reddit_query_text, compact
+        )
+        qres = await _query_payload(
+            searchable,
+            query,
+            url,
+            kind="Reddit titles or text",
+            max_matches=max_matches,
+            context_lines=context_lines,
+            include_match_toc=include_match_toc,
+            heading_lookup=heading_lookup,
+            match_segments=match_segments,
+        )
+        payload["format"] = "text"
+        matched = qres.pop("content")
+        query_note = qres.pop("note", None)
+        payload.update(qres)
+        if query_note:
+            payload["note"] = query_note
+        _set_content(payload, matched, hint=False, offset=offset)
+    else:
+        _set_content(payload, to_json(compact), hint=False, offset=offset)
+        if payload.get("truncated"):
+            payload["note"] = _join_note(
+                payload.get("note"),
+                "To find specific comments instead of paging, retry with "
+                "`query=` (a keyword/phrase or regex).",
+            )
+    for note in reddit_notes(
+        compact, reddit_source, reddit_trace, debug=debug_enabled()
+    ):
+        payload["note"] = _join_note(payload.get("note"), note)
+    return payload
+
+
+async def _extract_document_payload(
+    url: str,
+    fetch_url: str,
+    fetched: dict,
+    *,
+    status: int | None,
+    ctype: str,
+    via: str | None,
+    query: str | None,
+    offset: int,
+    max_matches: int,
+    context_lines: int,
+    include_match_toc: bool,
+) -> dict:
+    """Extract and format a document (PDF/Office/EPUB/etc.) via Tika or Firecrawl."""
+    if fetched.get("resource_kind") == "document_text":
+        extracted = fetched.get("text") or ""
+        if not extracted:
+            raise ToolError(
+                f"Document recovery returned no text (url={fetch_url}, status={status})."
+            )
+    else:
+        body = fetched.get("bytes")
+        if not body and fetched.get("text"):
+            body = fetched["text"].encode("utf-8", errors="replace")
+        if not body:
+            raise ToolError(f"Document returned no content (url={fetch_url}, status={status}).")
+        try:
+            extracted = await anyio.to_thread.run_sync(
+                partial(
+                    _tika_extract,
+                    body,
+                    cfg.tika_url,
+                    timeout=cfg.tika_timeout_seconds,
+                    ocr_strategy=cfg.tika_ocr_strategy,
+                    ocr_retry=cfg.tika_ocr_retry,
+                    max_output_bytes=cfg.max_download_bytes,
+                )
+            )
+        except Exception as exc:
+            detail = _redact_backend_secrets(exc)
+            raise ToolError(f"Document extraction failed for {fetch_url}: {detail}")
+    doc_payload = {
+        "url": fetch_url,
+        **_provenance(url, fetch_url, status, ctype or "application/octet-stream", via),
+        "format": "document_text",
+        "content_format": "markdown",
+    }
+    if query:
+        qres = await _query_payload(
+            extracted,
+            query,
+            fetch_url,
+            kind="document content",
+            max_matches=max_matches,
+            context_lines=context_lines,
+            include_match_toc=include_match_toc,
+        )
+        doc_payload.update(qres)
+        _set_content(doc_payload, qres["content"], offset=offset, hint=False)
+    else:
+        _set_content(
+            doc_payload,
+            extracted,
+            offset=offset,
+            suggest_query=True,
+            suggest_section=False,
+        )
+    return doc_payload
+
+
+async def _extract_image_payload(
+    url: str,
+    fetch_url: str,
+    fetched: dict,
+    *,
+    status: int | None,
+    ctype: str,
+    via: str | None,
+    section: str | None,
+    query: str | None,
+    offset: int,
+    max_matches: int,
+    context_lines: int,
+    include_match_toc: bool,
+) -> dict:
+    """Format an explicit metadata placeholder for a standalone image."""
+    if section:
+        raise ToolError(
+            "A standalone image has no heading sections; omit `section`."
+        )
+    marker, image_fields = await anyio.to_thread.run_sync(
+        _standalone_image_marker,
+        fetch_url,
+        ctype,
+        fetched.get("text"),
+        fetched.get("bytes"),
+    )
+    image_payload = {
+        "url": fetch_url,
+        **_provenance(url, fetch_url, status, ctype, via),
+        "format": "image",
+        **image_fields,
+        "note": (
+            "The content marker is returned in place of the image. Any "
+            "description comes from embedded metadata, not visual analysis."
+        ),
+    }
+    if query:
+        qres = await _query_payload(
+            marker,
+            query,
+            fetch_url,
+            kind="image metadata",
+            max_matches=max_matches,
+            context_lines=context_lines,
+            include_match_toc=include_match_toc,
+        )
+        marker = qres.pop("content")
+        extra_note = qres.pop("note", None)
+        image_payload.update(qres)
+        if extra_note:
+            image_payload["note"] = _join_note(image_payload.get("note"), extra_note)
+    _set_content(image_payload, marker, hint=False, offset=offset)
+    return image_payload
+
+
+async def _extract_structured_payload(
+    url: str,
+    fetch_url: str,
+    text: str,
+    *,
+    status: int | None,
+    ctype: str,
+    via: str | None,
+    section: str | None,
+    firecrawl_title: str | None,
+) -> dict:
+    """Extract structured metadata (whole page or single heading subtree)."""
+    if section:
+        try:
+            structured, available = await anyio.to_thread.run_sync(
+                _structured_section_from_html,
+                text,
+                fetch_url,
+                section,
+                cfg.max_image_descriptions,
+                cfg.max_enrich_headings,
+            )
+        except Exception as e:
+            raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
+        if structured is None:
+            available = available[: cfg.max_enrich_headings]
+            available_str = "; ".join(available) if available else "(none found)"
+            raise ToolError(
+                f"Section '{section}' not found on {fetch_url}. "
+                f"Available headings: {available_str}. "
+                "Retry with one of those headings, or omit `section` to fetch "
+                "the whole page."
+            )
+    else:
+        try:
+            structured = await anyio.to_thread.run_sync(
+                _structured_from_html,
+                text,
+                fetch_url,
+                cfg.max_image_descriptions,
+                cfg.max_enrich_headings,
+            )
+        except Exception as e:
+            raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
+    if firecrawl_title:
+        structured["title"] = firecrawl_title
+    # Cap headings and the (heading-derived) toc together so they stay aligned.
+    if structured.get("headings"):
+        structured["headings"] = structured["headings"][: cfg.max_enrich_headings]
+    if structured.get("toc"):
+        structured["toc"] = structured["toc"][: cfg.max_enrich_headings]
+    return {
+        "url": fetch_url,
+        **_provenance(url, fetch_url, status, ctype, via),
+        "format": "structured",
+        "content": structured,
+    }
+
+
+async def _extract_section_payload(
+    url: str,
+    fetch_url: str,
+    text: str,
+    *,
+    status: int | None,
+    ctype: str,
+    via: str | None,
+    section: str,
+    firecrawl_title: str | None,
+    query: str | None,
+    offset: int,
+    max_matches: int,
+    context_lines: int,
+    include_match_toc: bool,
+) -> dict:
+    """Extract one heading's section in text mode (with optional in-section query)."""
+    try:
+        soup_title, section_data, available, heading_lookup, is_contentless = (
+            await anyio.to_thread.run_sync(
+                _parse_section, text, section, fetch_url
+            )
+        )
+        soup_title = firecrawl_title or soup_title
+    except Exception as e:
+        raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
+    if is_contentless:
+        raise ToolError(
+            f"{fetch_url} produced no extractable text after page acquisition."
+        )
+    if section_data is None:
+        available_str = "; ".join(available) if available else "(none found)"
+        raise ToolError(
+            f"Section '{section}' not found on {fetch_url}. "
+            f"Available headings: {available_str}. "
+            "Retry with one of those headings, or omit `section` to fetch "
+            "the whole page."
+        )
+
+    section_payload = {
+        "url": fetch_url,
+        **_provenance(url, fetch_url, status, ctype, via),
+        "format": "section",
+        "title": soup_title,
+        "matched_heading": section_data["matched_heading"],
+        "anchor": section_data["anchor"],
+        "level": section_data["level"],
+        "next_heading": section_data["next_heading"],
+        "next_heading_anchor": section_data["next_heading_anchor"],
+    }
+    for field in ("source_fragment", "citation_url"):
+        if field in section_data:
+            section_payload[field] = section_data[field]
+    if query:
+        default_heading = {
+            "text": section_data["matched_heading"],
+            "anchor": section_data["anchor"],
+        }
+        if section_data.get("citation_url"):
+            default_heading["citation_url"] = section_data["citation_url"]
+        qres = await _query_payload(
+            section_data["text"],
+            query,
+            fetch_url,
+            kind="content in that section",
+            max_matches=max_matches,
+            context_lines=context_lines,
+            include_match_toc=include_match_toc,
+            default_heading=default_heading,
+            heading_lookup=heading_lookup,
+        )
+        section_payload.update(qres)
+        section_body = (
+            f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
+            f"{qres['content']}"
+        ).strip()
+    else:
+        section_body = (
+            f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
+            f"{section_data['text']}"
+        ).strip()
+    _set_content(
+        section_payload,
+        section_body,
+        offset=offset,
+        suggest_query=not query,
+        suggest_section=False,
+    )
+    return section_payload
+
+
 async def _fetch_one(
     url: str,
     mode: str = "text",
@@ -784,127 +1227,53 @@ async def _fetch_one(
         minimum=0,
     )
 
+    mode = (mode or "text").lower().strip()
+    if mode not in ("text", "structured"):
+        raise ToolError(f"Invalid mode '{mode}'. Use 'text' or 'structured'.")
+
     # A YouTube video URL has no useful scrapeable page content — the actual
     # content is the spoken transcript. Detect it and return the transcript
     # directly (via the YouTube helper) instead of fetching the watch page,
     # so the model needs only this one tool for both web pages and videos.
     if is_youtube_video_url(url):
-        # Force timestamps on when filtering so each matched caption line
-        # carries the [M:SS] marker the caller is usually after.
-        transcript = await fetch_transcript(url, force_timestamps=bool(query))
-        payload = {
-            "url": url,
-            **_provenance(url, url, 200, None, None),
-            "format": "youtube_transcript",
-        }
-        if query:
-            # Keep the metadata header (video id/language/source) for context
-            # and filter only the transcript body that follows the "---" rule.
-            header, sep, body = transcript.partition("\n---\n")
-            qres = await _query_payload(
-                body or transcript,
-                query,
-                url,
-                kind="transcript segment",
-                max_matches=resolved_max_matches,
-                context_lines=resolved_context_lines,
-                include_match_toc=include_match_toc,
-            )
-            filtered = f"{header}{sep}{qres.pop('content')}" if sep else qres.pop("content")
-            payload.update(qres)
-            _set_content(payload, filtered, offset=offset, hint=False)
-        else:
-            _set_content(payload, transcript, offset=offset, hint=False)
-        if payload.get("truncated"):
-            payload["note"] = _join_note(
-                payload.get("note"),
-                "To jump straight to relevant transcript lines instead, retry with `query=`.",
-            )
-        return payload
-
-    mode = (mode or "text").lower().strip()
-    if mode not in ("text", "structured"):
-        raise ToolError(f"Invalid mode '{mode}'. Use 'text' or 'structured'.")
+        return await _fetch_youtube_payload(
+            url,
+            query=query,
+            offset=offset,
+            max_matches=resolved_max_matches,
+            context_lines=resolved_context_lines,
+            include_match_toc=include_match_toc,
+        )
 
     section = (section or "").strip() or None
 
-    reddit_request = is_reddit_url(url)
-    if reddit_request:
-        try:
-            fetched, compact, reddit_source, reddit_trace = await acquire_reddit(url)
-        except RedditPostDeletedError as exc:
-            raise ToolError(f"{url}: {exc}")
-        except Exception as exc:
-            detail = _redact_backend_secrets(
-                exc, cfg.reddit_client_secret
-            )
-            raise ToolError(f"Fetch failed for {url}: {detail}")
-
-        source_url = reddit_source_url(url, reddit_source, fetched)
-        status = fetched.get("status")
-        ctype = (fetched.get("content_type") or "").lower()
-        payload = {
-            "url": source_url,
-            **_provenance(url, source_url, status, ctype, fetched.get("via")),
-            "format": "json",
-        }
-        if query:
-            # Search a readable rendering (one heading per post/comment/item)
-            # rather than the single-line JSON, so matches are extractive
-            # windows that name the comment they came from.
-            searchable, heading_lookup, match_segments = await anyio.to_thread.run_sync(
-                reddit_query_text, compact
-            )
-            qres = await _query_payload(
-                searchable,
-                query,
-                url,
-                kind="Reddit titles or text",
-                max_matches=resolved_max_matches,
-                context_lines=resolved_context_lines,
-                include_match_toc=include_match_toc,
-                heading_lookup=heading_lookup,
-                match_segments=match_segments,
-            )
-            payload["format"] = "text"
-            matched = qres.pop("content")
-            query_note = qres.pop("note", None)
-            payload.update(qres)
-            if query_note:
-                payload["note"] = query_note
-            _set_content(payload, matched, hint=False, offset=offset)
-        else:
-            _set_content(payload, to_json(compact), hint=False, offset=offset)
-            if payload.get("truncated"):
-                payload["note"] = _join_note(
-                    payload.get("note"),
-                    "To find specific comments instead of paging, retry with "
-                    "`query=` (a keyword/phrase or regex).",
-                )
-        for note in reddit_notes(
-            compact, reddit_source, reddit_trace, debug=debug_enabled()
-        ):
-            payload["note"] = _join_note(payload.get("note"), note)
-        return payload
+    if is_reddit_url(url):
+        return await _fetch_reddit_payload(
+            url,
+            query=query,
+            offset=offset,
+            max_matches=resolved_max_matches,
+            context_lines=resolved_context_lines,
+            include_match_toc=include_match_toc,
+        )
 
     fetch_url = url
-    fetched: dict | None = None
-    primary_exc: Exception | None = None
     try:
         # The acquisition module owns the complete browser-first policy: direct
         # resource probe, FlareSolverr, quality assessment, optional classifier,
         # circuit breaker, hedge, and Firecrawl fallback.
         fetched = await _acquire_page(fetch_url)
     except Exception as exc:
-        primary_exc = exc
-
-    if primary_exc is not None:
-        detail = _redact_backend_secrets(primary_exc)
-        detail = detail.strip() or type(primary_exc).__name__
+        detail = _redact_backend_secrets(exc)
+        detail = detail.strip() or type(exc).__name__
         raise ToolError(f"Fetch failed for {fetch_url}: {detail}")
 
     if fetched is None:  # Defensive invariant for type checkers and future edits.
         raise ToolError(f"Fetch failed for {fetch_url}: no acquisition result")
+
+    resolved_url = fetched.get("url")
+    if isinstance(resolved_url, str) and resolved_url.strip():
+        fetch_url = resolved_url.strip()
 
     status = fetched["status"]
     ctype = (fetched.get("content_type") or "").lower()
@@ -931,109 +1300,47 @@ async def _fetch_one(
         else None
     )
 
-    # Document handling: PDF, Office, OpenDocument, RTF, EPUB, etc. are
-    # routed to Apache Tika 4 and returned as Markdown, regardless of the
-    # requested mode. Keep the document_text envelope for client compatibility. Detected by content-type/extension or — for a document
-    # served with a generic/wrong content-type and no telling extension — by a
-    # magic-byte sniff of the raw bytes.
+    # Document handling: PDF, Office, OpenDocument, RTF, EPUB, etc. are routed
+    # to Apache Tika 4 and returned as Markdown, regardless of requested mode.
     if (
         fetched.get("resource_kind") in ("document", "document_text")
         or _is_tika_document(ctype, fetch_url)
         or _sniff_document_bytes(fetched.get("bytes"))
     ):
-        if fetched.get("resource_kind") == "document_text":
-            extracted = fetched.get("text") or ""
-            if not extracted:
-                raise ToolError(
-                    f"Document recovery returned no text (url={fetch_url}, status={status})."
-                )
-        else:
-            body = fetched.get("bytes")
-            if not body and fetched.get("text"):
-                body = fetched["text"].encode("utf-8", errors="replace")
-            if not body:
-                raise ToolError(f"Document returned no content (url={fetch_url}, status={status}).")
-            try:
-                extracted = await asyncio.to_thread(
-                    _tika_extract,
-                    body,
-                    cfg.tika_url,
-                    timeout=cfg.tika_timeout_seconds,
-                    ocr_strategy=cfg.tika_ocr_strategy,
-                    ocr_retry=cfg.tika_ocr_retry,
-                    max_output_bytes=cfg.max_download_bytes,
-                )
-            except Exception as exc:
-                tika_password = urlparse(cfg.tika_url).password or ""
-                detail = redact_secrets(exc, tika_password)
-                raise ToolError(f"Document extraction failed for {fetch_url}: {detail}")
-        doc_payload = {
-            "url": fetch_url,
-            **_provenance(url, fetch_url, status, ctype or "application/octet-stream", via),
-            "format": "document_text",
-            "content_format": "markdown",
-        }
-        if query:
-            qres = await _query_payload(
-                extracted,
-                query,
-                fetch_url,
-                kind="document content",
-                max_matches=resolved_max_matches,
-                context_lines=resolved_context_lines,
-                include_match_toc=include_match_toc,
-            )
-            doc_payload.update(qres)
-            _set_content(doc_payload, qres["content"], offset=offset)
-        else:
-            _set_content(doc_payload, extracted, offset=offset)
-        return doc_payload
+        return await _extract_document_payload(
+            url,
+            fetch_url,
+            fetched,
+            status=status,
+            ctype=ctype,
+            via=via,
+            query=query,
+            offset=offset,
+            max_matches=resolved_max_matches,
+            context_lines=resolved_context_lines,
+            include_match_toc=include_match_toc,
+        )
 
-    # A direct image has no surrounding HTML from which to obtain alt text or a
-    # caption. Return an explicit text placeholder instead of treating the bytes
-    # as unsupported media; SVG title/description metadata is surfaced when it
-    # exists, while raster images clearly report that no textual description was
-    # available. This is metadata extraction, not pixel-level visual analysis.
+    # Standalone images return an explicit metadata placeholder rather than
+    # failing as unsupported binary media.
     if (
         fetched.get("resource_kind") == "image"
         or _is_image_resource(ctype, fetch_url, fetched.get("bytes"))
     ):
-        if section:
-            raise ToolError(
-                "A standalone image has no heading sections; omit `section`."
-            )
-        marker, image_fields = _standalone_image_marker(
-            fetch_url, ctype, fetched.get("text"), fetched.get("bytes")
+        return await _extract_image_payload(
+            url,
+            fetch_url,
+            fetched,
+            status=status,
+            ctype=ctype,
+            via=via,
+            section=section,
+            query=query,
+            offset=offset,
+            max_matches=resolved_max_matches,
+            context_lines=resolved_context_lines,
+            include_match_toc=include_match_toc,
         )
-        image_payload = {
-            "url": fetch_url,
-            **_provenance(url, fetch_url, status, ctype, via),
-            "format": "image",
-            **image_fields,
-            "note": (
-                "The content marker is returned in place of the image. Any "
-                "description comes from embedded metadata, not visual analysis."
-            ),
-        }
-        if query:
-            qres = await _query_payload(
-                marker,
-                query,
-                fetch_url,
-                kind="image metadata",
-                max_matches=resolved_max_matches,
-                context_lines=resolved_context_lines,
-                include_match_toc=include_match_toc,
-            )
-            marker = qres.pop("content")
-            extra_note = qres.pop("note", None)
-            image_payload.update(qres)
-            if extra_note:
-                image_payload["note"] = _join_note(
-                    image_payload.get("note"), extra_note
-                )
-        _set_content(image_payload, marker, hint=False, offset=offset)
-        return image_payload
 
     if fetched.get("bytes") is not None and fetched.get("text") is None:
         raise _unsupported_media_error(
@@ -1045,8 +1352,7 @@ async def _fetch_one(
     # JSON responses
     if "json" in ctype:
         try:
-            parsed = json.loads(text)
-            compact = parsed
+            compact = json.loads(text)
             json_payload = {
                 "url": fetch_url,
                 **_provenance(url, fetch_url, status, ctype or "application/json", via),
@@ -1059,9 +1365,36 @@ async def _fetch_one(
         except Exception:
             pass
 
-    # HTML / text
-    # `query` is a content search, so it overrides "structured" (which would
-    # return only metadata); structured mode applies only without a query.
+    # HTML / text: each branch parses the HTML exactly once.
+    if mode == "structured" and not query:
+        return await _extract_structured_payload(
+            url,
+            fetch_url,
+            text,
+            status=status,
+            ctype=ctype,
+            via=via,
+            section=section,
+            firecrawl_title=firecrawl_title,
+        )
+
+    if section:
+        return await _extract_section_payload(
+            url,
+            fetch_url,
+            text,
+            status=status,
+            ctype=ctype,
+            via=via,
+            section=section,
+            firecrawl_title=firecrawl_title,
+            query=query,
+            offset=offset,
+            max_matches=resolved_max_matches,
+            context_lines=resolved_context_lines,
+            include_match_toc=include_match_toc,
+        )
+
     try:
         soup_title, plain, text_format, heading_lookup = await anyio.to_thread.run_sync(
             _render_text_mode, text, fetch_url
@@ -1072,123 +1405,11 @@ async def _fetch_one(
 
     # Acquisition already rejected empty/block/error renders. Keep a final
     # extraction-level invariant in case a parser removes all nominally visible
-    # content. Structured mode may legitimately consist only of metadata.
-    if _is_contentless(plain) and not (mode == "structured" and not query):
+    # content.
+    if _is_contentless(plain):
         raise ToolError(
             f"{fetch_url} produced no extractable text after page acquisition."
         )
-
-    if mode == "structured" and not query:
-        # With a `section`, scope the metadata to that heading's subtree so the
-        # headings/toc describe just that section, not the whole page.
-        if section:
-            try:
-                structured, available = await anyio.to_thread.run_sync(
-                    _structured_section_from_html,
-                    text,
-                    fetch_url,
-                    section,
-                    cfg.max_image_descriptions,
-                )
-            except Exception as e:
-                raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
-            if structured is None:
-                available = available[: cfg.max_enrich_headings]
-                available_str = "; ".join(available) if available else "(none found)"
-                raise ToolError(
-                    f"Section '{section}' not found on {fetch_url}. "
-                    f"Available headings: {available_str}. "
-                    "Retry with one of those headings, or omit `section` to fetch "
-                    "the whole page."
-                )
-        else:
-            try:
-                structured = await anyio.to_thread.run_sync(
-                    _structured_from_html,
-                    text,
-                    fetch_url,
-                    cfg.max_image_descriptions,
-                )
-            except Exception as e:
-                raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
-        if firecrawl_title:
-            structured["title"] = firecrawl_title
-        # Cap headings and the (heading-derived) toc together so they stay aligned.
-        if structured.get("headings"):
-            structured["headings"] = structured["headings"][: cfg.max_enrich_headings]
-        if structured.get("toc"):
-            structured["toc"] = structured["toc"][: cfg.max_enrich_headings]
-        payload = {
-            "url": fetch_url,
-            **_provenance(url, fetch_url, status, ctype, via),
-            "format": "structured",
-            "content": structured,
-        }
-        return payload
-
-    # mode == "text"
-    if section:
-        try:
-            soup_title, section_data, available = await anyio.to_thread.run_sync(
-                _parse_section, text, section, fetch_url
-            )
-            soup_title = firecrawl_title or soup_title
-        except Exception as e:
-            raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
-        if section_data is None:
-            available_str = "; ".join(available) if available else "(none found)"
-            raise ToolError(
-                f"Section '{section}' not found on {fetch_url}. "
-                f"Available headings: {available_str}. "
-                "Retry with one of those headings, or omit `section` to fetch "
-                "the whole page."
-            )
-
-        section_payload = {
-            "url": fetch_url,
-            **_provenance(url, fetch_url, status, ctype, via),
-            "format": "section",
-            "title": soup_title,
-            "matched_heading": section_data["matched_heading"],
-            "anchor": section_data["anchor"],
-            "level": section_data["level"],
-            "next_heading": section_data["next_heading"],
-            "next_heading_anchor": section_data["next_heading_anchor"],
-        }
-        for field in ("source_fragment", "citation_url"):
-            if field in section_data:
-                section_payload[field] = section_data[field]
-        # When `query` is also given, search within the matched section.
-        if query:
-            default_heading = {
-                "text": section_data["matched_heading"],
-                "anchor": section_data["anchor"],
-            }
-            if section_data.get("citation_url"):
-                default_heading["citation_url"] = section_data["citation_url"]
-            qres = await _query_payload(
-                section_data["text"],
-                query,
-                fetch_url,
-                kind="content in that section",
-                max_matches=resolved_max_matches,
-                context_lines=resolved_context_lines,
-                include_match_toc=include_match_toc,
-                default_heading=default_heading,
-                heading_lookup=heading_lookup,
-            )
-            section_payload.update(qres)
-            section_body = (
-                f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
-                f"{qres['content']}"
-            ).strip()
-        else:
-            section_body = (
-                f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
-                f"{section_data['text']}"
-            ).strip()
-        _set_content(section_payload, section_body, offset=offset)
-        return section_payload
 
     # An undetected/bypassed block can't reach here: a detected wall on the
     # direct response already raised above, and a FlareSolverr success has
@@ -1215,7 +1436,13 @@ async def _fetch_one(
         if soup_title:
             content = f"{soup_title}\n\n{content}"
         text_payload.update(qres)
-        _set_content(text_payload, content, offset=offset)
+        _set_content(
+            text_payload,
+            content,
+            offset=offset,
+            suggest_query=False,
+            suggest_section=True,
+        )
     else:
         if soup_title:
             plain = f"{soup_title}\n\n{plain}"
@@ -1283,7 +1510,11 @@ def register(mcp: FastMCP) -> None:
         # One URL per call. Reading several pages is done by calling the tool
         # again rather than batching, which small models handled unreliably.
         # `_fetch_one` validates the URL (scheme/blank) and raises ToolError.
-        resolved_offset = offset if isinstance(offset, int) and offset > 0 else 0
+        resolved_offset = (
+            offset
+            if isinstance(offset, int) and not isinstance(offset, bool) and offset > 0
+            else 0
+        )
         payload = await _fetch_one(
             url,
             mode,

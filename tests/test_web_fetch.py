@@ -189,7 +189,7 @@ def test_direct_resource_probe_identifies_octet_stream_html(monkeypatch, patch_h
         )
 
     patch_httpx(handler)
-    status, _headers, body, ctype, is_html = run(
+    status, _headers, body, ctype, is_html, final_url = run(
         web_fetch._direct_resource_fetch(
             "https://example.com/generic", 5, "t", False
         )
@@ -198,13 +198,14 @@ def test_direct_resource_probe_identifies_octet_stream_html(monkeypatch, patch_h
     assert body == b""
     assert ctype == "text/html"
     assert is_html is True
+    assert final_url == "https://example.com/generic"
 
 
 def test_direct_resource_probe_keeps_json(monkeypatch, patch_httpx):
     patch_httpx(lambda request: httpx.Response(
         200, content=b'{"ok":true}', headers={"content-type": "application/octet-stream"}
     ))
-    _status, _headers, body, ctype, is_html = run(
+    _status, _headers, body, ctype, is_html, final_url = run(
         web_fetch._direct_resource_fetch(
             "https://example.com/api", 5, "t", False
         )
@@ -212,6 +213,7 @@ def test_direct_resource_probe_keeps_json(monkeypatch, patch_httpx):
     assert body == b'{"ok":true}'
     assert ctype == "application/json"
     assert is_html is False
+    assert final_url == "https://example.com/api"
 
 
 def test_direct_resource_probe_keeps_binary(monkeypatch, patch_httpx):
@@ -219,7 +221,7 @@ def test_direct_resource_probe_keeps_binary(monkeypatch, patch_httpx):
     patch_httpx(lambda request: httpx.Response(
         200, content=png, headers={"content-type": "image/png"}
     ))
-    _status, _headers, body, ctype, is_html = run(
+    _status, _headers, body, ctype, is_html, final_url = run(
         web_fetch._direct_resource_fetch(
             "https://example.com/image.png", 5, "t", False
         )
@@ -227,6 +229,7 @@ def test_direct_resource_probe_keeps_binary(monkeypatch, patch_httpx):
     assert body == png
     assert ctype == "image/png"
     assert is_html is False
+    assert final_url == "https://example.com/image.png"
 
 
 # --------------------------- download size cap ---------------------------
@@ -253,7 +256,7 @@ def test_download_cap_allows_within_limit(patch_httpx):
         return httpx.Response(200, content=b"small", headers={"content-type": "text/plain"})
 
     patch_httpx(handler)
-    status, _headers, body, ctype = run(
+    status, _headers, body, ctype, _final_url = run(
         web_fetch._httpx_fetch(
             "https://example.com/ok", timeout=5, user_agent="t",
             verify_ssl=False, max_bytes=1000,
@@ -269,7 +272,7 @@ def test_download_cap_zero_is_unbounded(patch_httpx):
         return httpx.Response(200, content=big, headers={"content-type": "text/plain"})
 
     patch_httpx(handler)
-    _status, _headers, body, _ctype = run(
+    _status, _headers, body, _ctype, _final_url = run(
         web_fetch._httpx_fetch(
             "https://example.com/big", timeout=5, user_agent="t",
             verify_ssl=False, max_bytes=0,
@@ -346,7 +349,7 @@ def test_firecrawl_fetch_uses_v2_scrape_contract(patch_httpx):
         return httpx.Response(200, json=payload)
 
     patch_httpx(handler)
-    status, ctype, html, title = run(
+    status, ctype, html, title, final_url = run(
         web_fetch._firecrawl_fetch(
             "https://example.com/page",
             api_url="https://api.firecrawl.dev/v2/scrape",
@@ -367,6 +370,7 @@ def test_firecrawl_fetch_uses_v2_scrape_contract(patch_httpx):
     assert ctype == "text/html; charset=utf-8"
     assert "Rendered content." in html
     assert title == "Canonical page title"
+    assert final_url == "https://example.com/page"
 
 
 def test_firecrawl_fetch_can_request_markdown_for_document(patch_httpx):
@@ -386,7 +390,7 @@ def test_firecrawl_fetch_can_request_markdown_for_document(patch_httpx):
         )
 
     patch_httpx(handler)
-    status, ctype, text, title = run(
+    status, ctype, text, title, final_url = run(
         web_fetch._firecrawl_fetch(
             "https://example.com/report.pdf",
             api_url="https://api.firecrawl.dev/v2/scrape",
@@ -400,6 +404,7 @@ def test_firecrawl_fetch_can_request_markdown_for_document(patch_httpx):
     assert ctype == "text/markdown"
     assert text == "Extracted protected PDF text."
     assert title == "Report"
+    assert final_url == "https://example.com/report.pdf"
 
 
 def test_firecrawl_fetch_surfaces_api_error(patch_httpx):
@@ -514,6 +519,11 @@ def test_ip_of_unwraps_ipv4_mapped_ipv6():
     assert str(ip) == "169.254.169.254"
 
 
+def test_ip_of_unwraps_nat64_well_known_prefix():
+    assert str(_ip_of("64:ff9b::169.254.169.254")) == "169.254.169.254"
+    assert str(_ip_of("64:ff9b::8.8.8.8")) == "8.8.8.8"
+
+
 def test_ip_of_strips_scope_id():
     ip = _ip_of("fe80::1%eth0")
     assert ip is not None
@@ -550,6 +560,25 @@ def test_allowlisted_net_not_blocked():
 
     net = ipaddress.ip_network("10.0.0.0/8")
     assert _addr_is_blocked("10.1.2.3", (net,)) is False
+    assert _addr_is_blocked("64:ff9b::10.1.2.3", (net,)) is False
+
+
+def test_nat64_ipv4_compatible_and_multicast_blocked():
+    # NAT64-embedded private/metadata IPv4 must be blocked, while NAT64-embedded
+    # public IPv4 remains reachable on DNS64/NAT64 networks.
+    assert _addr_is_blocked("64:ff9b::169.254.169.254") is True
+    assert _addr_is_blocked("64:ff9b::10.0.0.1") is True
+    assert _addr_is_blocked("64:ff9b::8.8.8.8") is False
+    # Deprecated IPv4-compatible IPv6 (reserved) must be blocked.
+    assert _addr_is_blocked("::127.0.0.1") is True
+    assert _addr_is_blocked("::169.254.169.254") is True
+    # IPv4 and IPv6 multicast must be blocked.
+    assert _addr_is_blocked("224.0.0.1") is True
+    assert _addr_is_blocked("239.255.255.250") is True
+    assert _addr_is_blocked("ff02::1") is True
+    assert _addr_is_blocked("ff0e::1") is True
+    # Global unicast IPv6 remains allowed.
+    assert _addr_is_blocked("2606:4700:4700::1111") is False
 
 
 # --------------------------- _assert_url_allowed (async) ---------------------------
@@ -569,6 +598,40 @@ def test_assert_url_rejects_no_host(monkeypatch):
     _clear_allowlist(monkeypatch)
     with pytest.raises(SSRFError):
         run(_assert_url_allowed("http:///nohost"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        r"http://169.254.169.254\@example.com/",
+        r"http://169.254.169.254\latest\meta-data\@example.com/",
+        r"https://example.com\path",
+        "http://169.254.169.254\t@example.com/",
+        "http://169.254.169.254\n@example.com/",
+        "https://example.com/a\r\nb",
+        "http://169.254.169.254 @example.com/",
+        "http://user@169.254.169.254@example.com/",
+        "http://[::1/",
+        "http://example.com:99999/",
+    ],
+)
+def test_assert_url_rejects_ambiguous_or_malformed_authority(monkeypatch, url):
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        web_fetch.socket, "getaddrinfo",
+        lambda host, port: [(socket.AF_INET, None, None, "", ("93.184.216.34", 0))],
+    )
+    with pytest.raises(SSRFError):
+        run(_assert_url_allowed(url))
+
+
+def test_assert_url_allows_backslash_in_query(monkeypatch):
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        web_fetch.socket, "getaddrinfo",
+        lambda host, port: [(socket.AF_INET, None, None, "", ("93.184.216.34", 0))],
+    )
+    run(_assert_url_allowed(r"https://example.com/search?q=a\b"))
 
 
 def test_assert_url_allows_public_host(monkeypatch):
@@ -702,18 +765,71 @@ def test_firecrawl_discards_body_when_metadata_url_is_private(monkeypatch, patch
 
 
 def test_assert_peer_allowed_blocks_private_connect(monkeypatch):
+    """httpcore streams expose the connected peer via 'server_addr', not 'peername'."""
     _clear_allowlist(monkeypatch)
 
-    class _Stream:
+    class _HttpcoreStream:
         def get_extra_info(self, name):
-            assert name == "peername"
-            return ("169.254.169.254", 80)
+            if name == "server_addr":
+                return ("169.254.169.254", 80)
+            return None
 
     class _Resp:
-        extensions = {"network_stream": _Stream()}
+        extensions = {"network_stream": _HttpcoreStream()}
 
     with pytest.raises(SSRFError, match="connected to non-public"):
         web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
+
+
+def test_assert_peer_allowed_blocks_private_connect_via_anyio_stream(monkeypatch):
+    """Verify against httpcore's real AnyIOStream.get_extra_info key contract."""
+    import anyio.abc
+    from httpcore._backends.anyio import AnyIOStream
+
+    _clear_allowlist(monkeypatch)
+
+    class _FakeAnyioSocketStream:
+        def extra(self, attribute, default=None):
+            if attribute is anyio.abc.SocketAttribute.remote_address:
+                return ("169.254.169.254", 80)
+            return default
+
+    class _Resp:
+        extensions = {"network_stream": AnyIOStream(_FakeAnyioSocketStream())}
+
+    with pytest.raises(SSRFError, match="connected to non-public"):
+        web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
+
+
+def test_assert_peer_allowed_falls_back_to_peername(monkeypatch):
+    _clear_allowlist(monkeypatch)
+
+    class _LegacyStream:
+        def get_extra_info(self, name):
+            if name == "peername":
+                return ("127.0.0.1", 8080)
+            return None
+
+    class _Resp:
+        extensions = {"network_stream": _LegacyStream()}
+
+    with pytest.raises(SSRFError, match="connected to non-public"):
+        web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
+
+
+def test_assert_peer_allowed_allows_public_connect(monkeypatch):
+    _clear_allowlist(monkeypatch)
+
+    class _HttpcoreStream:
+        def get_extra_info(self, name):
+            if name == "server_addr":
+                return ("93.184.216.34", 443)
+            return None
+
+    class _Resp:
+        extensions = {"network_stream": _HttpcoreStream()}
+
+    web_fetch._assert_peer_allowed("https://example.com/page", _Resp())
 
 
 def test_assert_peer_allowed_skips_missing_peer(monkeypatch):
@@ -732,3 +848,426 @@ def test_capacity_limiter_reuses_until_total_changes():
     third = web_fetch._capacity_limiter("direct", 3)
     assert third is not first
     assert third.total_tokens == 3
+
+
+# --------------------------- bounded decompression (#4) ---------------------------
+
+class _AsyncRawStream(httpx.AsyncByteStream):
+    """Stream raw wire bytes through httpx without eager Response.__init__ decoding."""
+
+    def __init__(self, data: bytes, chunk_size: int = 65536) -> None:
+        self._data = data
+        self._chunk_size = chunk_size
+
+    async def __aiter__(self):
+        for i in range(0, len(self._data), self._chunk_size):
+            yield self._data[i : i + self._chunk_size]
+
+
+class _SyncRawStream(httpx.SyncByteStream):
+    def __init__(self, data: bytes, chunk_size: int = 65536) -> None:
+        self._data = data
+        self._chunk_size = chunk_size
+
+    def __iter__(self):
+        for i in range(0, len(self._data), self._chunk_size):
+            yield self._data[i : i + self._chunk_size]
+
+
+@pytest.mark.parametrize("kind", ["gzip_multi", "deflate_zlib", "deflate_raw", "br", "zstd_multi"])
+def test_httpx_fetch_decodes_all_supported_content_encodings(patch_httpx, kind):
+    import gzip
+    import zlib
+    import brotli
+    import zstandard
+
+    payload = b"hello bounded decompression world! " * 10
+    if kind == "gzip_multi":
+        enc = "gzip"
+        compressed = gzip.compress(b"hello ") + gzip.compress(b"world!")
+        want = b"hello world!"
+    elif kind == "deflate_zlib":
+        enc = "deflate"
+        compressed = zlib.compress(payload)
+        want = payload
+    elif kind == "deflate_raw":
+        enc = "deflate"
+        raw_deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        compressed = raw_deflate.compress(payload) + raw_deflate.flush()
+        want = payload
+    elif kind == "br":
+        enc = "br"
+        compressed = brotli.compress(payload)
+        want = payload
+    else:
+        enc = "zstd"
+        compressed = (
+            zstandard.ZstdCompressor().compress(b"hello ")
+            + zstandard.ZstdCompressor().compress(b"world!")
+        )
+        want = b"hello world!"
+
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(compressed, chunk_size=13),
+            headers={"Content-Encoding": enc, "Content-Type": "text/plain"},
+        )
+    )
+    status, _hdrs, body, _ctype, _final_url = run(
+        web_fetch._httpx_fetch(
+            "https://example.com/compressed",
+            timeout=5,
+            user_agent="t",
+            verify_ssl=False,
+            max_bytes=4096,
+        )
+    )
+    assert status == 200
+    assert body == want
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "br", "zstd"])
+def test_httpx_fetch_blocks_decompression_bombs(patch_httpx, encoding):
+    """A small compressed payload expanding past max_bytes aborts incrementally."""
+    import gzip
+    import zlib
+    import brotli
+    import zstandard
+
+    raw = b"A" * (10 * 1024 * 1024)  # 10 MiB
+    if encoding == "gzip":
+        compressed = gzip.compress(raw)
+    elif encoding == "deflate":
+        compressed = zlib.compress(raw)
+    elif encoding == "br":
+        compressed = brotli.compress(raw)
+    else:
+        compressed = zstandard.ZstdCompressor().compress(raw)
+    # Sanity check: the wire payload itself is far smaller than max_bytes.
+    assert len(compressed) < 65536
+
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(compressed),
+            headers={"Content-Encoding": encoding, "Content-Type": "text/plain"},
+        )
+    )
+    with pytest.raises(DownloadTooLargeError):
+        run(
+            web_fetch._httpx_fetch(
+                "https://example.com/bomb",
+                timeout=5,
+                user_agent="t",
+                verify_ssl=False,
+                max_bytes=4096,
+            )
+        )
+
+
+def test_httpx_fetch_rejects_stacked_content_encoding(patch_httpx):
+    import gzip
+
+    doubly = gzip.compress(gzip.compress(b"nested"))
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(doubly),
+            headers={"Content-Encoding": "gzip, gzip", "Content-Type": "text/plain"},
+        )
+    )
+    with pytest.raises(httpx.DecodingError, match="stacked"):
+        run(
+            web_fetch._httpx_fetch(
+                "https://example.com/stacked",
+                timeout=5,
+                user_agent="t",
+                verify_ssl=False,
+                max_bytes=4096,
+            )
+        )
+
+
+def test_direct_resource_fetch_blocks_zstd_bomb_during_sniff(patch_httpx):
+    import zstandard
+
+    compressed = zstandard.ZstdCompressor().compress(b"A" * (10 * 1024 * 1024))
+    patch_httpx(
+        lambda request: httpx.Response(
+            200,
+            stream=_AsyncRawStream(compressed),
+            headers={
+                "Content-Encoding": "zstd",
+                "Content-Type": "application/octet-stream",
+            },
+        )
+    )
+    with pytest.raises(DownloadTooLargeError):
+        run(
+            web_fetch._direct_resource_fetch(
+                "https://example.com/blob",
+                timeout=5,
+                user_agent="t",
+                verify_ssl=False,
+                max_bytes=4096,
+            )
+        )
+
+
+def test_tika_blocks_gzip_decompression_bomb(monkeypatch):
+    import gzip
+    from contextlib import contextmanager
+
+    compressed = gzip.compress(b"A" * (10 * 1024 * 1024))
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                stream=_SyncRawStream(compressed),
+                headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+            )
+        )
+        with httpx.Client(transport=transport) as client:
+            with client.stream(method, url, **kwargs) as resp:
+                yield resp
+
+    monkeypatch.setattr(web_fetch.httpx, "stream", stream)
+    with pytest.raises(DownloadTooLargeError):
+        web_fetch._tika_extract(b"%PDF", "http://tika:9998", max_output_bytes=4096)
+
+
+def test_pooled_fetch_client_does_not_persist_cookies(patch_httpx):
+    """#15: Cookies set by one response must never be sent on later fetches."""
+    seen_cookies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            content=b"ok",
+            headers={
+                "Content-Type": "text/plain",
+                "Set-Cookie": "session=secret-token; Path=/",
+            },
+        )
+
+    patch_httpx(handler)
+
+    async def scenario():
+        await web_fetch._httpx_fetch("https://example.com/a", 5, "t", False)
+        await web_fetch._httpx_fetch("https://example.com/b", 5, "t", False)
+        return len(web_fetch._fetch_client(False).cookies)
+
+    cookie_count = run(scenario())
+    assert seen_cookies == [None, None]
+    assert cookie_count == 0
+
+
+def test_assert_fetched_url_allowed_blocks_protocol_relative_private_host(monkeypatch):
+    """#16: Protocol-relative URLs with a host authority must still be SSRF-checked."""
+    _clear_allowlist(monkeypatch)
+    with pytest.raises(SSRFError):
+        run(web_fetch._assert_fetched_url_allowed("//169.254.169.254/latest/meta-data/"))
+    with pytest.raises(SSRFError):
+        run(web_fetch._assert_fetched_url_allowed("\\\\169.254.169.254\\secret"))
+    # Path-relative URLs with no host authority remain ignored.
+    run(web_fetch._assert_fetched_url_allowed("/relative/path"))
+
+
+def test_firecrawl_ignores_private_og_url_metadata(monkeypatch, patch_httpx):
+    """#16: Page-authored <meta property='og:url'> pointing at localhost must not raise SSRFError."""
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    payload = {
+        "success": True,
+        "data": {
+            "html": "<html><body><article><p>Public page.</p></article></body></html>",
+            "metadata": {
+                "statusCode": 200,
+                "url": "https://example.com/final",
+                "sourceURL": "https://example.com/start",
+                "ogUrl": "http://localhost:3000/dev-preview",
+            },
+        },
+    }
+    patch_httpx(lambda req: httpx.Response(200, json=payload))
+    status, _ctype, _html, _title, final_url = run(
+        web_fetch._firecrawl_fetch(
+            "https://example.com/start",
+            api_url="https://api.firecrawl.dev/v2/scrape",
+            api_key="fc-test",
+            timeout_seconds=30,
+        )
+    )
+    assert status == 200
+    assert final_url == "https://example.com/final"
+
+
+def test_sniff_textlike_handles_multibyte_utf8_split_at_4096():
+    """#24: Valid JSON whose multi-byte UTF-8 char straddles byte 4096 must still sniff as JSON."""
+    prefix = b'{"data":"' + (b"a" * (4095 - 9))
+    # Place a 3-byte UTF-8 character ("€" = E2 82 AC) starting at index 4095.
+    assert len(prefix) == 4095
+    body = prefix + "€".encode("utf-8") + b'"}'
+    assert web_fetch._sniff_textlike_ctype(body, "application/octet-stream") == "application/json"
+
+
+def test_chromium_error_detector_ignores_troubleshooting_articles():
+    """#24: Articles quoting 'This site can't be reached' + ERR_* are not Chrome errors."""
+    article = (
+        "<html><body><article><h1>How to fix This site can't be reached</h1>"
+        "<p>If Chrome shows ERR_CONNECTION_REFUSED or ERR_HTTP2_PROTOCOL_ERROR, "
+        "check your proxy and TLS settings.</p></article></body></html>"
+    )
+    assert _chromium_network_error_code(article) is None
+    # Huge documents are skipped without raising or matching.
+    huge = '<div id="main-frame-error">ERR_HTTP2_PROTOCOL_ERROR</div>' + ("x" * 300000)
+    assert _chromium_network_error_code(huge) is None
+
+
+def test_utf8_byte_size_exceeds_matches_exact_utf8_length():
+    """#43: Fast UTF-8 size check matches exact len(text.encode('utf-8')) > limit."""
+    samples = [
+        ("", 0),
+        ("a", 0),
+        ("a" * 100, 100),
+        ("a" * 101, 100),
+        ("€" * 33, 99),
+        ("€" * 34, 99),
+        ("😀" * 25, 100),
+        ("😀" * 26, 100),
+        ("a" * 50 + "€" * 17, 100),
+        ("a" * 50 + "€" * 17, 101),
+    ]
+    for text, limit in samples:
+        expected = len(text.encode("utf-8")) > limit
+        assert web_fetch._utf8_byte_size_exceeds(text, limit) is expected
+
+
+def test_direct_resource_fetch_read_html_streams_body_in_one_get(patch_httpx):
+    """#44: read_html=True reads HTML in a single GET rather than bailing with b''."""
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            content=b"<html><body><main><p>Single GET HTML.</p></main></body></html>",
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    patch_httpx(handler)
+    status, _headers, body, ctype, is_html, final_url = run(
+        web_fetch._direct_resource_fetch(
+            "https://example.com/page", 5, "ua", False, read_html=True
+        )
+    )
+    assert calls == 1
+    assert status == 200
+    assert is_html is True
+    assert "text/html" in ctype
+    assert b"Single GET HTML." in body
+    assert final_url == "https://example.com/page"
+
+
+def test_flaresolverr_and_firecrawl_reuse_pooled_backend_client(monkeypatch, patch_httpx):
+    """#45: FlareSolverr and Firecrawl share the pooled backend AsyncClient on a loop."""
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "flaresolverr":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "solution": {
+                        "url": "https://example.com/a",
+                        "status": 200,
+                        "headers": {},
+                        "response": "<html><body><p>ok</p></body></html>",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "html": "<html><body><p>ok</p></body></html>",
+                    "metadata": {"statusCode": 200, "url": "https://example.com/b"},
+                },
+            },
+        )
+
+    patch_httpx(handler)
+
+    async def scenario():
+        await web_fetch._flaresolverr_fetch(
+            "https://example.com/a", "http://flaresolverr:8191", 5000, 10
+        )
+        c1 = web_fetch._backend_client()
+        await web_fetch._firecrawl_fetch(
+            "https://example.com/b",
+            api_url="https://api.firecrawl.dev/v2/scrape",
+            api_key="fc-test",
+            timeout_seconds=10,
+        )
+        c2 = web_fetch._backend_client()
+        return c1 is c2, len(web_fetch._fetch_clients)
+
+    same_client, pool_size = run(scenario())
+    assert same_client is True
+    assert pool_size == 1
+
+
+def test_redirect_loop_enforces_total_wall_clock_deadline(monkeypatch, patch_httpx):
+    """#39: Total timeout budget is shared across redirect hops instead of reset per hop."""
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    now = [100.0]
+    monkeypatch.setattr(web_fetch.time, "monotonic", lambda: now[0])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Advance clock past total deadline during the first redirect hop.
+        now[0] += 6.0
+        return httpx.Response(302, headers={"Location": "https://example.com/hop2"})
+
+    patch_httpx(handler)
+    with pytest.raises(httpx.TimeoutException, match="following redirects"):
+        run(web_fetch._httpx_fetch("https://example.com/start", 5.0, "ua", False))
+
+
+def test_firecrawl_non_2xx_html_error_reports_http_status_not_invalid_json(patch_httpx):
+    """#39: Non-2xx HTML gateway errors from Firecrawl must report HTTP status, not invalid JSON."""
+    patch_httpx(
+        lambda req: httpx.Response(
+            502,
+            content=b"<html><body>502 Bad Gateway</body></html>",
+            headers={"Content-Type": "text/html"},
+        )
+    )
+    with pytest.raises(RuntimeError, match=r"HTTP 502.*502 Bad Gateway"):
+        run(
+            web_fetch._firecrawl_fetch(
+                "https://example.com/a",
+                api_url="https://api.firecrawl.dev/v2/scrape",
+                api_key="fc-test",
+                timeout_seconds=10,
+            )
+        )

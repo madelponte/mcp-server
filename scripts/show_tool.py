@@ -46,9 +46,17 @@ async def _run(name: str | None, as_json: bool) -> int:
     by_name = {t.name: t for t in tools}
 
     if name is None:
+        ordered = sorted(tools, key=lambda t: t.name)
+        if as_json:
+            payload = [
+                t.to_mcp_tool().model_dump(exclude_none=True, by_alias=True)
+                for t in ordered
+            ]
+            print(json.dumps(payload, indent=2))
+            return 0
         # No tool given: list them all with their first description line.
-        print(f"{len(tools)} tool(s):\n")
-        for t in sorted(tools, key=lambda t: t.name):
+        print(f"{len(ordered)} tool(s):\n")
+        for t in ordered:
             first_line = (t.description or "").strip().splitlines()
             summary = first_line[0] if first_line else ""
             print(f"  {t.name:<22} {summary}")

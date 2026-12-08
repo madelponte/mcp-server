@@ -18,7 +18,10 @@ post is gone and no copy survives.
 """
 
 import asyncio
+from http import cookiejar
 import json
+import logging
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -31,10 +34,18 @@ from bs4 import BeautifulSoup
 
 from config import web_search_settings as cfg
 from .cache import TTLCache
+from .http_pool import AsyncClientPool
 from .serialize import to_json
 from .page_acquire import UnexpectedResourceHTMLError, acquire_page as _acquire_page
 from .web_extract import _markdown_from_soup, _plain_text_from_soup
-from .web_fetch import DownloadTooLargeError, _decode_body, _redact_backend_secrets
+from .web_fetch import (
+    DownloadTooLargeError,
+    _NullCookiePolicy,
+    _decode_body,
+    _iter_bounded_bytes,
+    _redact_backend_secrets,
+    _utf8_byte_size_exceeds,
+)
 from .web_search import (
     _BRAVE_SAFESEARCH,
     _brave_query,
@@ -42,6 +53,36 @@ from .web_search import (
     _resolve_optional_choice,
     _resolve_search_lang,
 )
+
+
+log = logging.getLogger(__name__)
+
+_client_pool = AsyncClientPool("Reddit", log=log)
+_http_clients = _client_pool.clients
+
+
+def _http_client() -> httpx.AsyncClient:
+    verify_ssl = cfg.verify_ssl
+    return _client_pool.get(
+        verify_ssl,
+        lambda: httpx.AsyncClient(
+            verify=verify_ssl,
+            cookies=cookiejar.CookieJar(policy=_NullCookiePolicy()),
+        ),
+    )
+
+
+async def close_clients() -> None:
+    """Close every pooled Reddit/archive client and drop the pool."""
+    await _client_pool.aclose()
+
+
+def _cache_reddit_archive(cache_key: str, result: tuple[dict, Any]) -> None:
+    """Cache an archive result only when it fits within cache_max_item_bytes."""
+    limit = cfg.cache_max_item_bytes
+    if limit > 0 and _utf8_byte_size_exceeds(to_json(result[1]), limit):
+        return
+    _reddit_archive_cache.set(cache_key, result)
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +146,7 @@ _ARCHIVE_LISTING_EXCERPT_CHARS = 300
 # Compacted archive results, keyed by archive request URL, so paging through a
 # long thread with `offset` (or a re-fetch) does not re-download it.
 _reddit_archive_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
+_reddit_oauth_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 
 
 class RedditPostDeletedError(RuntimeError):
@@ -120,9 +162,20 @@ _REDDIT_SUBREDDIT_RE = re.compile(r"^/r/(?P<sub>[^/]+)", re.I)
 _REDDIT_SEARCH_MAX_TITLE_WORDS = 60
 
 _REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+_MAX_REDDIT_REDIRECTS = 5
 _reddit_access_token: str | None = None
 _reddit_access_token_expires_at = 0.0
 _reddit_access_token_credentials: tuple[str, str] | None = None
+_reddit_token_lock = anyio.Lock()
+
+
+def _invalidate_reddit_token() -> None:
+    global _reddit_access_token
+    global _reddit_access_token_expires_at
+    global _reddit_access_token_credentials
+    _reddit_access_token = None
+    _reddit_access_token_expires_at = 0.0
+    _reddit_access_token_credentials = None
 
 
 class _RedditRequestQueue:
@@ -138,9 +191,9 @@ class _RedditRequestQueue:
         self._next_request_at = 0.0
 
     async def acquire(self, url: str) -> tuple[dict, Any, str, list[str]]:
-        # A cached archive result makes no upstream request, so it neither
-        # waits for nor consumes the quiet period.
-        cached = _reddit_archive_cached(url)
+        # A cached OAuth or archive result makes no upstream request, so it
+        # neither waits for nor consumes the quiet period.
+        cached = _reddit_cached_result(url)
         if cached is not None:
             return cached
         delay = cfg.reddit_request_delay_seconds
@@ -148,6 +201,11 @@ class _RedditRequestQueue:
             return await _acquire_reddit_unqueued(url)
 
         async with self._lock:
+            # Re-check after acquiring the lock in case an earlier concurrent
+            # waiter populated the cache while we waited.
+            cached = _reddit_cached_result(url)
+            if cached is not None:
+                return cached
             wait = self._next_request_at - time.monotonic()
             if wait > 0:
                 await anyio.sleep(wait)
@@ -186,8 +244,9 @@ def _mark_reddit_rss_retired() -> None:
 def _rss_response_means_retired(fetched: dict) -> bool:
     """Whether an RSS response shows Reddit no longer serves feeds at all."""
     status = fetched.get("status") or 0
-    if status == 429 or status >= 500:
-        # Per-minute budget, or a transient server/CDN failure.
+    if status in (400, 404, 429) or status >= 500:
+        # Per-URL bad/missing path, per-minute budget, or transient server/CDN
+        # failure must never trip the process-wide 6-hour RSS retirement latch.
         return False
     if status == 410:
         return True
@@ -198,21 +257,14 @@ def _rss_response_means_retired(fetched: dict) -> bool:
 
 
 def _is_reddit_search_url(url: str) -> bool:
-    segments = [s for s in _reddit_clean_path(url).split("/") if s]
-    return bool(segments) and segments[-1].lower() == "search"
-
-
-def _normalize_reddit_url(url: str) -> str:
-    """Return the legacy unauthenticated JSON representation of a Reddit URL."""
-    if not is_reddit_url(url):
-        return url
-    p = urlparse(url)
-    path = p.path or "/"
-    if path.endswith("/"):
-        path = path[:-1]
-    if not path.endswith(".json"):
-        path = path + ".json"
-    return urlunparse((p.scheme or "https", "www.reddit.com", path, "", p.query, ""))
+    segments = [s.lower() for s in _reddit_clean_path(url).split("/") if s]
+    if segments == ["search"]:
+        return True
+    return (
+        len(segments) == 3
+        and segments[0] in {"r", "u", "user"}
+        and segments[2] == "search"
+    )
 
 
 def _reddit_clean_path(url: str) -> str:
@@ -446,6 +498,46 @@ def _compact_reddit_json(data: Any) -> Any:
             if more_children:
                 result["more_children"] = more_children
             return result
+
+        if isinstance(data, dict) and data.get("kind") == "Listing":
+            children = (data.get("data") or {}).get("children") or []
+            items: list[dict] = []
+            for node in children:
+                if not isinstance(node, dict):
+                    continue
+                kind = node.get("kind")
+                d = node.get("data") or {}
+                if not isinstance(d, dict):
+                    continue
+                if kind == "t3":
+                    item: dict[str, Any] = {
+                        "id": d.get("id"),
+                        "title": d.get("title"),
+                        "author": d.get("author"),
+                        "subreddit": d.get("subreddit"),
+                        "score": d.get("score"),
+                        "num_comments": d.get("num_comments"),
+                        "permalink": d.get("permalink"),
+                        "url": d.get("url"),
+                        "created_utc": d.get("created_utc"),
+                    }
+                    selftext = d.get("selftext")
+                    if isinstance(selftext, str) and selftext.strip():
+                        item["text"] = selftext
+                    items.append({k: v for k, v in item.items() if v is not None})
+                elif kind == "t1":
+                    item = {
+                        "id": d.get("id"),
+                        "title": d.get("link_title"),
+                        "author": d.get("author"),
+                        "subreddit": d.get("subreddit"),
+                        "score": d.get("score"),
+                        "permalink": d.get("permalink"),
+                        "body": d.get("body"),
+                        "created_utc": d.get("created_utc"),
+                    }
+                    items.append({k: v for k, v in item.items() if v is not None})
+            return {"items": items, "items_returned": len(items)}
     except Exception:
         pass
     return data
@@ -475,15 +567,22 @@ async def _reddit_token() -> str:
         )
 
     credentials = (client_id, client_secret)
-    now = time.monotonic()
     if (
         _reddit_access_token
         and _reddit_access_token_credentials == credentials
-        and now < _reddit_access_token_expires_at - 30
+        and time.monotonic() < _reddit_access_token_expires_at - 30
     ):
         return _reddit_access_token
 
-    async with httpx.AsyncClient(verify=cfg.verify_ssl) as client:
+    async with _reddit_token_lock:
+        if (
+            _reddit_access_token
+            and _reddit_access_token_credentials == credentials
+            and time.monotonic() < _reddit_access_token_expires_at - 30
+        ):
+            return _reddit_access_token
+
+        client = _http_client()
         try:
             response = await client.post(
                 _REDDIT_TOKEN_URL,
@@ -496,61 +595,85 @@ async def _reddit_token() -> str:
             raise RuntimeError(
                 f"Reddit OAuth network error: {exc.__class__.__name__} - {str(exc)[:200]}"
             ) from exc
-    if response.status_code >= 400:
-        # Distinguish auth failures from other server errors
-        if response.status_code in (401, 403):
+        if response.status_code >= 400:
+            # Distinguish auth failures from other server errors
+            if response.status_code in (401, 403):
+                raise RuntimeError(
+                    f"Reddit OAuth authentication failed (HTTP {response.status_code}). "
+                    "Check that client_id and client_secret are correct and the app is approved."
+                )
             raise RuntimeError(
-                f"Reddit OAuth authentication failed (HTTP {response.status_code}). "
-                "Check that client_id and client_secret are correct and the app is approved."
+                f"Reddit OAuth token endpoint returned HTTP {response.status_code}"
             )
-        raise RuntimeError(
-            f"Reddit OAuth token endpoint returned HTTP {response.status_code}"
-        )
-    try:
-        data = response.json()
-        token = str(data["access_token"]).strip()
-        expires_in = max(60, int(data.get("expires_in", 3600)))
-    except Exception as exc:
-        raise RuntimeError("Reddit OAuth token endpoint returned invalid JSON") from exc
-    if not token:
-        raise RuntimeError("Reddit OAuth token endpoint returned an empty access token")
+        try:
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+            raw_token = data.get("access_token")
+            expires_in = max(60, int(data.get("expires_in", 3600)))
+        except Exception as exc:
+            raise RuntimeError("Reddit OAuth token endpoint returned invalid JSON") from exc
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            raise RuntimeError("Reddit OAuth token endpoint returned an empty access token")
+        token = raw_token.strip()
 
-    _reddit_access_token = token
-    _reddit_access_token_expires_at = time.monotonic() + expires_in
-    _reddit_access_token_credentials = credentials
-    return token
+        _reddit_access_token = token
+        _reddit_access_token_expires_at = time.monotonic() + expires_in
+        _reddit_access_token_credentials = credentials
+        return token
 
 
 async def _fetch_reddit_oauth(url: str) -> dict:
     """Fetch one Reddit JSON representation using application-only OAuth."""
     token = await _reddit_token()
-    fetch_url = _reddit_oauth_url(url)
+    current = _reddit_oauth_url(url)
     headers = {
         "Authorization": f"Bearer {token}",
         "User-Agent": cfg.reddit_user_agent.strip(),
         "Accept": "application/json",
     }
-    async with httpx.AsyncClient(verify=cfg.verify_ssl) as client:
+    status = 0
+    ctype = "application/json"
+    chunks: list[bytes] = []
+    client = _http_client()
+    for _ in range(_MAX_REDDIT_REDIRECTS + 1):
         async with client.stream(
-            "GET", fetch_url, headers=headers, timeout=cfg.http_timeout_seconds
+            "GET", current, headers=headers, timeout=cfg.http_timeout_seconds
         ) as response:
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if cfg.max_download_bytes and total > cfg.max_download_bytes:
-                    raise DownloadTooLargeError(
-                        f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
-                        "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
+            location = response.headers.get("location")
+            if response.is_redirect and location:
+                next_url = str(response.url.join(location))
+                parsed_next = urlparse(next_url)
+                if (
+                    parsed_next.scheme != "https"
+                    or (parsed_next.hostname or "").lower() != "oauth.reddit.com"
+                ):
+                    raise RuntimeError(
+                        f"Reddit OAuth redirected to unexpected host: {next_url}"
                     )
+                current = next_url
+                continue
+            chunks = []
+            error_msg = (
+                f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
+                "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
+            )
+            async for chunk in _iter_bounded_bytes(
+                response, cfg.max_download_bytes, error_msg
+            ):
                 chunks.append(chunk)
             status = response.status_code
             ctype = response.headers.get("content-type", "application/json")
+            break
+    else:
+        raise RuntimeError(f"Reddit OAuth exceeded {_MAX_REDDIT_REDIRECTS} redirects")
+    if status == 401:
+        _invalidate_reddit_token()
     if status >= 400:
         raise RuntimeError(f"Reddit OAuth JSON returned HTTP {status}")
     body = b"".join(chunks)
     return {
-        "url": fetch_url,
+        "url": current,
         "status": status,
         "content_type": ctype,
         "text": _decode_body(body, ctype),
@@ -585,7 +708,15 @@ def _brave_configured() -> bool:
 
 async def _fetch_reddit_oembed(url: str) -> tuple[dict, dict]:
     """Fetch Reddit's official oEmbed record (title/author, no body) for a post."""
-    fetched = await _acquire_page(_reddit_oembed_url(url))
+    try:
+        fetched = await _acquire_page(_reddit_oembed_url(url))
+    except UnexpectedResourceHTMLError as exc:
+        if exc.status == 404:
+            raise RedditPostDeletedError(
+                "Reddit reports that this post does not exist: it was deleted, or the "
+                "URL is wrong. No archived copy is available."
+            ) from exc
+        raise RuntimeError(f"HTTP {exc.status}") from exc
     if fetched.get("status") == 404:
         raise RedditPostDeletedError(
             "Reddit reports that this post does not exist: it was deleted, or the "
@@ -675,16 +806,41 @@ async def _reddit_archive_get(path: str, params: dict) -> tuple[str, Any]:
 
 async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
     base = urlparse(cfg.reddit_archive_api_url.strip().rstrip("/"))
-    auth = (unquote(base.username), unquote(base.password or "")) if base.username else None
+    auth = (
+        (unquote(base.username or ""), unquote(base.password or ""))
+        if base.username is not None or base.password is not None
+        else None
+    )
     # Use Basic auth separately so neither provenance nor HTTP URLs include userinfo.
     public_base = base._replace(netloc=base.netloc.rsplit("@", 1)[-1]).geturl()
     request_url = f"{public_base}{path}?{urlencode(params)}"
     headers = {"User-Agent": _ARCHIVE_USER_AGENT, "Accept": "application/json"}
+    current = request_url
+    base_host = (base.hostname or "").lower()
+    chunks: list[bytes] = []
     try:
-        async with httpx.AsyncClient(verify=cfg.verify_ssl, auth=auth) as client:
-            async with client.stream(
-                "GET", request_url, headers=headers, timeout=cfg.http_timeout_seconds
-            ) as response:
+        client = _http_client()
+        for _ in range(_MAX_REDDIT_REDIRECTS + 1):
+            stream_kwargs: dict[str, Any] = {
+                "headers": headers,
+                "timeout": cfg.http_timeout_seconds,
+            }
+            if auth is not None:
+                stream_kwargs["auth"] = auth
+            async with client.stream("GET", current, **stream_kwargs) as response:
+                location = response.headers.get("location")
+                if response.is_redirect and location:
+                    next_url = str(response.url.join(location))
+                    parsed_next = urlparse(next_url)
+                    if (
+                        parsed_next.scheme not in ("http", "https")
+                        or (parsed_next.hostname or "").lower() != base_host
+                    ):
+                        raise RuntimeError(
+                            f"Archive redirected to unexpected host: {next_url}"
+                        )
+                    current = next_url
+                    continue
                 status = response.status_code
                 if status >= 400:
                     detail = f"HTTP {status}"
@@ -700,16 +856,20 @@ async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
                     if error:
                         _raise_archive_error(error, f"{detail}, ")
                     raise RuntimeError(detail)
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if cfg.max_download_bytes and total > cfg.max_download_bytes:
-                        raise DownloadTooLargeError(
-                            f"Archive response exceeds the {cfg.max_download_bytes}-byte "
-                            "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
-                        )
+                chunks = []
+                error_msg = (
+                    f"Archive response exceeds the {cfg.max_download_bytes}-byte "
+                    "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
+                )
+                async for chunk in _iter_bounded_bytes(
+                    response, cfg.max_download_bytes, error_msg
+                ):
                     chunks.append(chunk)
+                break
+        else:
+            raise RuntimeError(
+                f"Archive exceeded {_MAX_REDDIT_REDIRECTS} redirects"
+            )
     except httpx.RequestError as exc:
         raise RuntimeError(
             f"network error: {exc.__class__.__name__} - {str(exc)[:200]}"
@@ -838,7 +998,7 @@ async def _fetch_reddit_archive_post(url: str) -> tuple[dict, dict]:
     ordered.update(compact)
     result = (_archive_fetched(post_url), ordered)
     if tree_error is None:
-        _reddit_archive_cache.set(cache_key, result)
+        _cache_reddit_archive(cache_key, result)
     return result
 
 
@@ -848,7 +1008,7 @@ def _reddit_archive_listing_plan(url: str) -> tuple[dict, dict[str, tuple[str, d
     Returns (listing metadata, {"posts"|"comments": (path, params)}) or raises
     RuntimeError for pages the archive cannot list.
     """
-    segments = [s for s in _reddit_clean_path(url).split("/") if s]
+    segments = [unquote(s) for s in _reddit_clean_path(url).split("/") if s]
     lowered = [s.lower() for s in segments]
     limit = cfg.reddit_archive_max_listing
     common = {"sort": "desc", "limit": limit}
@@ -904,6 +1064,33 @@ def _archive_listing_cache_key(requests: dict[str, tuple[str, dict]]) -> str:
     return "listing:" + to_json(sorted(
         (key, path, sorted(params.items())) for key, (path, params) in requests.items()
     ))
+
+
+def _reddit_oauth_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
+    """Return a cached OAuth result when OAuth is enabled and the URL is cached."""
+    if not _reddit_oauth_requested():
+        return None
+    cached = _reddit_oauth_cache.get(_reddit_oauth_url(url))
+    if cached is None:
+        return None
+    fetched, compact = cached
+    return fetched, compact, "oauth", ["OAuth JSON succeeded (cached)"]
+
+
+def _reddit_cached_result(url: str) -> tuple[dict, Any, str, list[str]] | None:
+    """Return any cached Reddit result in priority order (OAuth, then archive)."""
+    cached = _reddit_oauth_cached(url)
+    if cached is not None:
+        return cached
+    return _reddit_archive_cached(url)
+
+
+def _cache_reddit_oauth(url: str, fetched: dict, compact: Any) -> None:
+    """Cache a compacted OAuth result when it fits within cache_max_item_bytes."""
+    limit = cfg.cache_max_item_bytes
+    if limit > 0 and _utf8_byte_size_exceeds(fetched.get("text") or "", limit):
+        return
+    _reddit_oauth_cache.set(_reddit_oauth_url(url), (fetched, compact))
 
 
 def _reddit_archive_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
@@ -996,6 +1183,16 @@ def _archive_comment_item(item: dict) -> dict:
     return {k: v for k, v in out.items() if v is not None}
 
 
+def _sort_timestamp(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return ts if math.isfinite(ts) else 0.0
+
+
 async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
     """Return a newest-first archive listing for a subreddit, search, or user."""
     meta, requests = _reddit_archive_listing_plan(url)
@@ -1021,7 +1218,7 @@ async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
         render = _archive_post_item if key == "posts" else _archive_comment_item
         for raw in result[1]:
             if isinstance(raw, dict):
-                items.append((float(raw.get("created_utc") or 0), render(raw)))
+                items.append((_sort_timestamp(raw.get("created_utc")), render(raw)))
     if request_url is None:
         raise RuntimeError("; ".join(failures.values()))
 
@@ -1040,7 +1237,7 @@ async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
         compact["unavailable"] = failures
     result = (_archive_fetched(request_url), compact)
     if not failures:
-        _reddit_archive_cache.set(cache_key, result)
+        _cache_reddit_archive(cache_key, result)
     return result
 
 
@@ -1131,7 +1328,8 @@ def reddit_query_text(
     def body(text: Any) -> None:
         if isinstance(text, str):
             for line in text.split("\n"):
-                add(line, line)
+                safe = line.replace("{#", "{ #")
+                add(safe, safe)
 
     def details(*parts: str) -> str:
         joined = ", ".join(part for part in parts if part)
@@ -1313,11 +1511,16 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
     is_post = _is_reddit_post_url(url)
 
     if _reddit_oauth_requested():
+        cached_oauth = _reddit_oauth_cached(url)
+        if cached_oauth is not None:
+            return cached_oauth
         try:
             fetched = await _fetch_reddit_oauth(url)
             parsed = json.loads(fetched.get("text") or "")
+            compact = _compact_reddit_json(parsed)
+            _cache_reddit_oauth(url, fetched, compact)
             trace.append("OAuth JSON succeeded")
-            return fetched, _compact_reddit_json(parsed), "oauth", trace
+            return fetched, compact, "oauth", trace
         except Exception as exc:
             failure = _reddit_failure_trace("OAuth JSON", exc)
             errors.append(failure)

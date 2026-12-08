@@ -21,6 +21,7 @@ from fastmcp.tools import ToolResult
 
 from config import wolfram_settings as cfg
 from .cache import TTLCache
+from .http_pool import AsyncClientPool
 from .output_schemas import WOLFRAM_OUTPUT_SCHEMA
 from .serialize import log_call, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
@@ -42,16 +43,12 @@ _result_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 # The Wolfram endpoint is often queried in short bursts. Reuse a loop-local
 # AsyncClient so repeated calls keep the connection pool warm. Include the
 # current AsyncClient class id for test isolation when httpx is monkeypatched.
-_http_clients: dict[tuple[int, int], httpx.AsyncClient] = {}
+_client_pool = AsyncClientPool("Wolfram", log=log)
+_http_clients = _client_pool.clients
 
 
 def _http_client() -> httpx.AsyncClient:
-    key = (id(asyncio.get_running_loop()), id(httpx.AsyncClient))
-    client = _http_clients.get(key)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient()
-        _http_clients[key] = client
-    return client
+    return _client_pool.get()
 
 
 async def close_clients() -> None:
@@ -60,12 +57,7 @@ async def close_clients() -> None:
     Called from the server's lifespan shutdown (``server.run_http``); see
     ``close_clients`` in ``web_fetch`` for the rationale.
     """
-    for client in list(_http_clients.values()):
-        try:
-            await client.aclose()
-        except Exception:
-            log.exception("Failed to close a shared Wolfram client.")
-    _http_clients.clear()
+    await _client_pool.aclose()
 
 
 # --------------------------- Response structuring ---------------------------
@@ -108,7 +100,7 @@ def _parse_assumptions(body: str) -> dict | None:
     """
     used: str | None = None
     alternatives: list[dict] = []
-    for ln in body.split("\n"):
+    for ln in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         ln = ln.strip()
         m = _ASSUMING_RE.match(ln)
         if m:
@@ -131,12 +123,13 @@ def _structure_result(body: str, query: str) -> dict:
     ``{query, data:{label: value, …}, assumptions?, url?}``. Falls back to a
     single ``result`` field holding the cleaned text if no sections parse, so a
     short or unexpectedly-shaped answer is never reduced to nothing."""
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     data: dict[str, str] = {}
     assumptions: dict | None = None
     url: str | None = None
     last_key: str | None = None  # section an unlabeled block continues
 
-    for block in re.split(r"\n[ \t]*\n", body.strip()):
+    for block in re.split(r"\n[ \t]*\n", normalized.strip()):
         block = block.strip()
         if not block:
             continue
@@ -148,16 +141,30 @@ def _structure_result(body: str, query: str) -> dict:
 
         low = label.lower()
         if low == "query":
+            last_key = None
             continue  # the caller already knows what it asked
         if _URL_LABEL_RE.match(label):
             url = content.strip() or url
+            last_key = None
             continue
         if low in ("assumption", "assumptions"):
-            assumptions = _parse_assumptions(content)
+            parsed_assumptions = _parse_assumptions(content)
+            if parsed_assumptions:
+                if assumptions is None:
+                    assumptions = parsed_assumptions
+                else:
+                    if not assumptions.get("used") and parsed_assumptions.get("used"):
+                        assumptions["used"] = parsed_assumptions["used"]
+                    assumptions["alternatives"].extend(parsed_assumptions["alternatives"])
+            last_key = None
             continue
 
         content = _clean_body(content)
         if not content:
+            # A labeled image-only section ends the previous section so any
+            # later unlabeled block isn't misattributed to an earlier heading.
+            if label:
+                last_key = None
             continue  # section was image-only boilerplate
         if not label and last_key is not None:
             # An unlabeled block continues the previous section (e.g. the
@@ -177,8 +184,8 @@ def _structure_result(body: str, query: str) -> dict:
     if data:
         payload["data"] = data
     else:
-        cleaned = _clean_body(body)
-        payload["result"] = cleaned or body.strip()
+        cleaned = _clean_body(normalized)
+        payload["result"] = cleaned or normalized.strip()
     if url:
         payload["url"] = url
     return payload
@@ -269,7 +276,7 @@ def register(mcp: FastMCP) -> None:
                 f"Wolfram Alpha request timed out after {cfg.http_timeout_seconds}s."
             )
         except httpx.HTTPError as exc:
-            detail = redact_secrets(exc, cfg.app_id)
+            detail = redact_secrets(exc, app_id, cfg.app_id)
             raise ToolError(f"Network error contacting Wolfram Alpha: {detail}")
 
         status = response.status_code

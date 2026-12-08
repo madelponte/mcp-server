@@ -37,6 +37,7 @@ from pydantic import Field
 
 from config import geocoding_settings as cfg
 from .cache import TTLCache
+from .http_pool import AsyncClientPool
 from .output_schemas import PLACES_OUTPUT_SCHEMA
 from .serialize import log_call, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
@@ -46,7 +47,8 @@ log = logging.getLogger(__name__)
 # Reuse async clients per event loop to keep API calls from paying repeated
 # connection setup. The client class id keeps tests that monkeypatch
 # httpx.AsyncClient isolated from clients created under earlier patches.
-_http_clients: dict[tuple[int, int], httpx.AsyncClient] = {}
+_client_pool = AsyncClientPool("OSM", log=log)
+_http_clients = _client_pool.clients
 
 
 def _backend_error(exc: Exception, endpoint: str) -> str:
@@ -59,12 +61,7 @@ def _backend_error(exc: Exception, endpoint: str) -> str:
 
 
 def _http_client() -> httpx.AsyncClient:
-    key = (id(asyncio.get_running_loop()), id(httpx.AsyncClient))
-    client = _http_clients.get(key)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient()
-        _http_clients[key] = client
-    return client
+    return _client_pool.get()
 
 
 async def close_clients() -> None:
@@ -73,12 +70,7 @@ async def close_clients() -> None:
     Called from the server's lifespan shutdown (``server.run_http``); see
     ``close_clients`` in ``web_fetch`` for the rationale.
     """
-    for client in list(_http_clients.values()):
-        try:
-            await client.aclose()
-        except Exception:
-            log.exception("Failed to close a shared OSM client.")
-    _http_clients.clear()
+    await _client_pool.aclose()
 
 # Error convention: every genuine failure raises ToolError, which FastMCP turns
 # into a result with `isError: true`, so a model can't mistake a failure for a
@@ -210,9 +202,23 @@ _CATEGORY_FILTERS: dict[str, list[str]] = {
     "airport": ['["aeroway"="aerodrome"]'],
 }
 
+def _category_pattern(key: str) -> re.Pattern:
+    """Compile a word-boundary regex for a category key, allowing simple English plurals."""
+    if len(key) > 2 and key.endswith("y") and key[-2] not in "aeiou":
+        body = re.escape(key[:-1]) + r"(?:y|ies)"
+    elif key.endswith(("ch", "sh", "x", "s", "z")):
+        body = re.escape(key) + r"(?:es)?"
+    else:
+        body = re.escape(key) + r"s?"
+    return re.compile(rf"\b{body}\b")
+
+
 # Categories sorted longest-key-first so multi-word keys ("fast food") win over
 # the shorter substrings they contain ("food").
-_CATEGORY_ITEMS = sorted(_CATEGORY_FILTERS.items(), key=lambda kv: -len(kv[0]))
+_CATEGORY_ITEMS = [
+    (key, _category_pattern(key), filters)
+    for key, filters in sorted(_CATEGORY_FILTERS.items(), key=lambda kv: -len(kv[0]))
+]
 
 # Food-place defaults used when only a diet is given (e.g. "vegan").
 _FOOD_FILTERS = ['["amenity"~"restaurant|cafe|fast_food"]']
@@ -246,6 +252,12 @@ _PRIMARY_KEYS = (
 )
 
 
+_DIET_ITEMS = [
+    (word, re.compile(rf"\b{re.escape(word)}\b"), tag)
+    for word, tag in _DIET_TAGS.items()
+]
+
+
 def _build_filters(category: str) -> list[str]:
     """Translate a natural-language category into Overpass tag filters.
 
@@ -256,15 +268,15 @@ def _build_filters(category: str) -> list[str]:
     text = (category or "").lower().strip()
 
     diet_tag = None
-    for word, tag in _DIET_TAGS.items():
-        if word in text:
+    for _word, pattern, tag in _DIET_ITEMS:
+        if pattern.search(text):
             diet_tag = tag
-            text = text.replace(word, " ").strip()
+            text = pattern.sub(" ", text).strip()
             break
 
     base_filters = None
-    for key, filters in _CATEGORY_ITEMS:
-        if key in text:
+    for _key, pattern, filters in _CATEGORY_ITEMS:
+        if pattern.search(text):
             base_filters = filters
             break
 
@@ -273,11 +285,13 @@ def _build_filters(category: str) -> list[str]:
             base_filters = _FOOD_FILTERS  # a bare diet implies a place to eat
         else:
             # Unknown category: search POI names instead. Strip characters that
-            # could break out of the Overpass quoted string (prevents injection).
-            # Then escape regex metacharacters so a search like "Starbucks" is a
-            # literal match — without this, a term like ".*" would match every
-            # POI in the radius (a minor DoS / noise vector).
-            term = re.escape(re.sub(r'["\\]', "", category or "").strip())
+            # could break out of the Overpass quoted string (prevents injection)
+            # and collapse control characters (raw newlines break Overpass QL).
+            # Escape POSIX ERE metacharacters with a double backslash because
+            # Overpass QL unescapes string literals before passing them to ERE.
+            cleaned = re.sub(r'["\\]', "", category or "")
+            cleaned = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned).split())
+            term = _OVERPASS_ERE_META_RE.sub(r"\\\\\1", cleaned)
             if not term:
                 return []
             # Constrain the name regex to elements carrying an indexed POI key so
@@ -298,6 +312,7 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dphi = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    a = min(1.0, max(0.0, a))
     return 2 * r * math.asin(math.sqrt(a))
 
 
@@ -392,46 +407,66 @@ def _valid_lat_lon(lat: float, lon: float) -> bool:
     return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
 
 
-def _parse_coordinates(text: str | None) -> tuple[float, float] | None:
-    """Extract latitude/longitude from plain text or common map URLs.
+_OVERPASS_ERE_META_RE = re.compile(r"([.^$*+?()\[\]{}|])")
 
-    Supports values a model is likely to lift from map search results:
-    ``45.515118,-122.679485``, ``45.515118 -122.679485``, Apple Maps ``ll=``,
-    and OpenStreetMap ``#map=zoom/lat/lon`` fragments.
-    """
-    raw = (text or "").strip()
-    if not raw:
-        return None
+_PLAIN_COORDS_RE = re.compile(
+    r"^\s*([-+]?\d+(?:\.\d+)?)\s*[,/ ]\s*([-+]?\d+(?:\.\d+)?)\s*$"
+)
 
-    parsed = urlparse(raw)
-    query = parse_qs(parsed.query)
-    for key in ("ll", "sll"):
-        values = query.get(key)
-        if values:
-            coords = _parse_coordinates(values[0])
-            if coords:
-                return coords
 
-    fragment = unquote(parsed.fragment or "")
-    match = re.search(
-        r"(?:^|/)map=\d+(?:\.\d+)?/([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)",
-        fragment,
-    )
-    if match:
-        lat, lon = float(match.group(1)), float(match.group(2))
-        if _valid_lat_lon(lat, lon):
-            return lat, lon
-
-    match = re.search(
-        r"(?<![-+\d.])([-+]?\d+(?:\.\d+)?)\s*[,/ ]\s*([-+]?\d+(?:\.\d+)?)(?![\d.])",
-        raw,
-    )
+def _parse_plain_coordinates(text: str | None) -> tuple[float, float] | None:
+    """Parse a standalone 'lat,lon' / 'lat lon' / 'lat/lon' string (anchored)."""
+    match = _PLAIN_COORDS_RE.fullmatch((text or "").strip())
     if not match:
         return None
     lat, lon = float(match.group(1)), float(match.group(2))
     if _valid_lat_lon(lat, lon):
         return lat, lon
     return None
+
+
+def _parse_coordinates(text: str | None) -> tuple[float, float] | None:
+    """Extract latitude/longitude from plain text or common map URLs.
+
+    Supports values a model is likely to lift from map search results:
+    ``45.515118,-122.679485``, ``45.515118 -122.679485``, Apple Maps ``ll=``,
+    Google Maps ``/@lat,lon``, and OpenStreetMap ``#map=zoom/lat/lon``.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    parsed = urlparse(raw)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        query = parse_qs(parsed.query)
+        for key in ("ll", "sll"):
+            values = query.get(key)
+            if values:
+                coords = _parse_plain_coordinates(values[0])
+                if coords:
+                    return coords
+
+        fragment = unquote(parsed.fragment or "")
+        match = re.search(
+            r"(?:^|/)map=\d+(?:\.\d+)?/([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)",
+            fragment,
+        )
+        if match:
+            lat, lon = float(match.group(1)), float(match.group(2))
+            if _valid_lat_lon(lat, lon):
+                return lat, lon
+
+        path_match = re.search(
+            r"/@([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)(?:[,/]|$)",
+            parsed.path or "",
+        )
+        if path_match:
+            lat, lon = float(path_match.group(1)), float(path_match.group(2))
+            if _valid_lat_lon(lat, lon):
+                return lat, lon
+        return None
+
+    return _parse_plain_coordinates(raw)
 
 
 def _parse_osm_object_url(text: str | None) -> tuple[str, str] | None:
@@ -482,6 +517,82 @@ def _format_place(entry: dict) -> dict:
     return {k: v for k, v in place.items() if v not in (None, {}, "")}
 
 
+async def _nominatim_get_json(
+    endpoint: str,
+    params: dict,
+    *,
+    detailed: bool,
+    timeout_label: str,
+):
+    """Send one rate-limited Nominatim JSON request and validate status/JSON."""
+    req_params = {
+        **params,
+        "format": "jsonv2",
+        "addressdetails": 1,
+    }
+    if detailed:
+        req_params["extratags"] = 1
+        req_params["namedetails"] = 1
+    if cfg.nominatim_email.strip():
+        req_params["email"] = cfg.nominatim_email.strip()
+
+    url = cfg.nominatim_url.rstrip("/") + endpoint
+    headers = {"User-Agent": cfg.user_agent, "Accept-Language": cfg.language}
+
+    try:
+        client = _http_client()
+        async with _osm_limiter.request_slot(cfg.min_request_interval_seconds):
+            resp = await client.get(
+                url,
+                params=req_params,
+                headers=headers,
+                timeout=cfg.http_timeout_seconds,
+            )
+    except httpx.TimeoutException:
+        raise ToolError(f"{timeout_label} timed out after {cfg.http_timeout_seconds}s.")
+    except httpx.HTTPError as exc:
+        raise ToolError(
+            f"Network error contacting the geocoder: {_backend_error(exc, url)}"
+        )
+
+    if resp.status_code == 429:
+        raise ToolError(
+            "The geocoder rate-limited the request (HTTP 429). The public "
+            "Nominatim API allows ~1 request/second; slow down or self-host."
+        )
+    if resp.status_code >= 400:
+        raise ToolError(
+            f"Geocoder error (HTTP {resp.status_code}): {resp.text[:200]}"
+        )
+
+    try:
+        return resp.json()
+    except ValueError:
+        raise ToolError("Geocoder returned a non-JSON response.")
+
+
+def _nominatim_entry(
+    item: dict, lat: float, lon: float, *, detailed: bool
+) -> dict:
+    """Normalize one Nominatim result dict into the shared place entry shape."""
+    entry = {
+        "name": item.get("display_name"),
+        "latitude": lat,
+        "longitude": lon,
+        "category": item.get("category") or item.get("class"),
+        "type": item.get("type"),
+        "address": item.get("address"),
+    }
+    if detailed:
+        entry["bounding_box"] = _parse_bbox(item.get("boundingbox"))
+        entry["extratags"] = item.get("extratags") or {}
+        entry["namedetails"] = item.get("namedetails") or {}
+        entry["importance"] = item.get("importance")
+        entry["osm_type"] = item.get("osm_type")
+        entry["osm_id"] = item.get("osm_id")
+    return entry
+
+
 async def _geocode(query: str, limit: int, detailed: bool = False) -> list[dict]:
     """Geocode a free-text query via Nominatim. Returns a (possibly empty) list
     of matches. Raises ToolError only on a real failure (network / bad status).
@@ -501,51 +612,12 @@ async def _geocode(query: str, limit: int, detailed: bool = False) -> list[dict]
     if cached is not None:
         return cached
 
-    params = {
-        "q": q,
-        "format": "jsonv2",
-        "limit": limit,
-        "addressdetails": 1,
-    }
-    if detailed:
-        params["extratags"] = 1
-        params["namedetails"] = 1
-    if cfg.nominatim_email.strip():
-        params["email"] = cfg.nominatim_email.strip()
-
-    url = cfg.nominatim_url.rstrip("/") + "/search"
-    headers = {"User-Agent": cfg.user_agent, "Accept-Language": cfg.language}
-
-    try:
-        client = _http_client()
-        async with _osm_limiter.request_slot(cfg.min_request_interval_seconds):
-            resp = await client.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=cfg.http_timeout_seconds,
-            )
-    except httpx.TimeoutException:
-        raise ToolError(f"Geocoding request timed out after {cfg.http_timeout_seconds}s.")
-    except httpx.HTTPError as exc:
-        raise ToolError(
-            f"Network error contacting the geocoder: {_backend_error(exc, url)}"
-        )
-
-    if resp.status_code == 429:
-        raise ToolError(
-            "The geocoder rate-limited the request (HTTP 429). The public "
-            "Nominatim API allows ~1 request/second; slow down or self-host."
-        )
-    if resp.status_code >= 400:
-        raise ToolError(
-            f"Geocoder error (HTTP {resp.status_code}): {resp.text[:200]}"
-        )
-
-    try:
-        data = resp.json()
-    except ValueError:
-        raise ToolError("Geocoder returned a non-JSON response.")
+    data = await _nominatim_get_json(
+        "/search",
+        {"q": q, "limit": limit},
+        detailed=detailed,
+        timeout_label="Geocoding request",
+    )
     if not isinstance(data, list):
         raise ToolError("Geocoder returned an unexpected JSON response shape.")
 
@@ -558,22 +630,7 @@ async def _geocode(query: str, limit: int, detailed: bool = False) -> list[dict]
             lon = float(item["lon"])
         except (KeyError, TypeError, ValueError):
             continue
-        entry = {
-            "name": item.get("display_name"),
-            "latitude": lat,
-            "longitude": lon,
-            "category": item.get("category") or item.get("class"),
-            "type": item.get("type"),
-            "address": item.get("address"),
-        }
-        if detailed:
-            entry["bounding_box"] = _parse_bbox(item.get("boundingbox"))
-            entry["extratags"] = item.get("extratags") or {}
-            entry["namedetails"] = item.get("namedetails") or {}
-            entry["importance"] = item.get("importance")
-            entry["osm_type"] = item.get("osm_type")
-            entry["osm_id"] = item.get("osm_id")
-        results.append(entry)
+        results.append(_nominatim_entry(item, lat, lon, detailed=detailed))
 
     _cache.set(cache_key, results)
     return results
@@ -594,75 +651,26 @@ async def _reverse_geocode(lat: float, lon: float, detailed: bool = False) -> di
     if cached is not None:
         return cached
 
-    params = {
-        "lat": f"{lat:.7f}",
-        "lon": f"{lon:.7f}",
-        "format": "jsonv2",
-        "addressdetails": 1,
-    }
-    if detailed:
-        params["extratags"] = 1
-        params["namedetails"] = 1
-    if cfg.nominatim_email.strip():
-        params["email"] = cfg.nominatim_email.strip()
-
-    url = cfg.nominatim_url.rstrip("/") + "/reverse"
-    headers = {"User-Agent": cfg.user_agent, "Accept-Language": cfg.language}
-
-    try:
-        client = _http_client()
-        async with _osm_limiter.request_slot(cfg.min_request_interval_seconds):
-            resp = await client.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=cfg.http_timeout_seconds,
-            )
-    except httpx.TimeoutException:
-        raise ToolError(
-            f"Reverse geocoding request timed out after {cfg.http_timeout_seconds}s."
-        )
-    except httpx.HTTPError as exc:
-        raise ToolError(
-            f"Network error contacting the geocoder: {_backend_error(exc, url)}"
-        )
-
-    if resp.status_code == 429:
-        raise ToolError(
-            "The geocoder rate-limited the request (HTTP 429). The public "
-            "Nominatim API allows ~1 request/second; slow down or self-host."
-        )
-    if resp.status_code >= 400:
-        raise ToolError(
-            f"Geocoder error (HTTP {resp.status_code}): {resp.text[:200]}"
-        )
-
-    try:
-        item = resp.json()
-    except ValueError:
-        raise ToolError("Geocoder returned a non-JSON response.")
+    item = await _nominatim_get_json(
+        "/reverse",
+        {"lat": f"{lat:.7f}", "lon": f"{lon:.7f}"},
+        detailed=detailed,
+        timeout_label="Reverse geocoding request",
+    )
     if not isinstance(item, dict):
         raise ToolError("Geocoder returned an unexpected JSON response shape.")
 
     if item.get("error"):
         raise ToolError(f"Could not reverse-geocode {lat:.7f}, {lon:.7f}: {item['error']}")
 
-    entry = {
-        "name": item.get("display_name"),
-        "latitude": _parse_float(item.get("lat")) or lat,
-        "longitude": _parse_float(item.get("lon")) or lon,
-        "category": item.get("category") or item.get("class"),
-        "type": item.get("type"),
-        "address": item.get("address"),
-    }
-    if detailed:
-        entry["bounding_box"] = _parse_bbox(item.get("boundingbox"))
-        entry["extratags"] = item.get("extratags") or {}
-        entry["namedetails"] = item.get("namedetails") or {}
-        entry["importance"] = item.get("importance")
-        entry["osm_type"] = item.get("osm_type")
-        entry["osm_id"] = item.get("osm_id")
-
+    parsed_lat = _parse_float(item.get("lat"))
+    parsed_lon = _parse_float(item.get("lon"))
+    entry = _nominatim_entry(
+        item,
+        lat if parsed_lat is None else parsed_lat,
+        lon if parsed_lon is None else parsed_lon,
+        detailed=detailed,
+    )
     _cache.set(cache_key, entry)
     return entry
 
@@ -677,51 +685,12 @@ async def _lookup_osm_object(osm_type: str, osm_id: str, detailed: bool = False)
     if cached is not None:
         return cached
 
-    params = {
-        "osm_ids": osm_ref,
-        "format": "jsonv2",
-        "addressdetails": 1,
-    }
-    if detailed:
-        params["extratags"] = 1
-        params["namedetails"] = 1
-    if cfg.nominatim_email.strip():
-        params["email"] = cfg.nominatim_email.strip()
-
-    url = cfg.nominatim_url.rstrip("/") + "/lookup"
-    headers = {"User-Agent": cfg.user_agent, "Accept-Language": cfg.language}
-
-    try:
-        client = _http_client()
-        async with _osm_limiter.request_slot(cfg.min_request_interval_seconds):
-            resp = await client.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=cfg.http_timeout_seconds,
-            )
-    except httpx.TimeoutException:
-        raise ToolError(f"OSM object lookup timed out after {cfg.http_timeout_seconds}s.")
-    except httpx.HTTPError as exc:
-        raise ToolError(
-            f"Network error contacting the geocoder: {_backend_error(exc, url)}"
-        )
-
-    if resp.status_code == 429:
-        raise ToolError(
-            "The geocoder rate-limited the request (HTTP 429). The public "
-            "Nominatim API allows ~1 request/second; slow down or self-host."
-        )
-    if resp.status_code >= 400:
-        raise ToolError(
-            f"Geocoder error (HTTP {resp.status_code}): {resp.text[:200]}"
-        )
-
-    try:
-        data = resp.json()
-    except ValueError:
-        raise ToolError("Geocoder returned a non-JSON response.")
-
+    data = await _nominatim_get_json(
+        "/lookup",
+        {"osm_ids": osm_ref},
+        detailed=detailed,
+        timeout_label="OSM object lookup",
+    )
     if not isinstance(data, list):
         raise ToolError("Geocoder returned an unexpected JSON response shape.")
     if not data:
@@ -735,22 +704,7 @@ async def _lookup_osm_object(osm_type: str, osm_id: str, detailed: bool = False)
     except (KeyError, TypeError, ValueError):
         raise ToolError(f"OpenStreetMap object {osm_ref} did not include coordinates.")
 
-    entry = {
-        "name": item.get("display_name"),
-        "latitude": lat,
-        "longitude": lon,
-        "category": item.get("category") or item.get("class"),
-        "type": item.get("type"),
-        "address": item.get("address"),
-    }
-    if detailed:
-        entry["bounding_box"] = _parse_bbox(item.get("boundingbox"))
-        entry["extratags"] = item.get("extratags") or {}
-        entry["namedetails"] = item.get("namedetails") or {}
-        entry["importance"] = item.get("importance")
-        entry["osm_type"] = item.get("osm_type")
-        entry["osm_id"] = item.get("osm_id")
-
+    entry = _nominatim_entry(item, lat, lon, detailed=detailed)
     _cache.set(cache_key, entry)
     return entry
 
@@ -890,10 +844,13 @@ async def _nearby_towns(
     )
     elements = await _overpass(query_ql)
 
-    # `town in display_name` only excludes names that are substrings of the center
-    # label (e.g. "Sacramento" out of "Sacramento, …"), so a distinct neighbor like
-    # "West Sacramento" — not a substring — is correctly kept.
-    exclude_l = (exclude or "").lower()
+    # Exclude the origin place by exact match against comma-separated components
+    # of its display name (e.g. "Sacramento" in "Sacramento, Sacramento County,
+    # California"), avoiding substring false positives (so "Sacramento" is kept
+    # when searching near "West Sacramento", and "York" near "New York").
+    exclude_parts = {
+        part.strip().lower() for part in (exclude or "").split(",") if part.strip()
+    }
     towns = []
     for el in elements:
         if el.get("type") == "node":
@@ -908,7 +865,7 @@ async def _nearby_towns(
         name = tags.get("name")
         if not name:
             continue
-        if exclude_l and name.lower() in exclude_l:
+        if exclude_parts and name.strip().lower() in exclude_parts:
             continue
 
         dist = _haversine_m(lat, lon, e_lat, e_lon)
@@ -1032,14 +989,14 @@ def register(mcp: FastMCP) -> None:
             if latitude is not None and longitude is not None:
                 coords = (float(latitude), float(longitude))
             elif near and near.strip():
-                coords = _parse_coordinates(near)
-                osm_object = _parse_osm_object_url(near) if not coords else None
+                osm_object = _parse_osm_object_url(near)
+                coords = _parse_coordinates(near) if not osm_object else None
 
-            if coords:
-                payload = await _place_lookup_coords(*coords)
-                return structured_result(log, "find_nearby_places", payload)
             if osm_object:
                 payload = await _place_lookup_osm_object(*osm_object)
+                return structured_result(log, "find_nearby_places", payload)
+            if coords:
+                payload = await _place_lookup_coords(*coords)
                 return structured_result(log, "find_nearby_places", payload)
 
             if not (near and near.strip()):
@@ -1070,14 +1027,14 @@ def register(mcp: FastMCP) -> None:
                     "Latitude must be -90..90 and longitude -180..180."
                 )
         elif near and near.strip():
-            coords = _parse_coordinates(near)
-            if coords:
-                lat, lon = coords
-            elif osm_object := _parse_osm_object_url(near):
+            osm_object = _parse_osm_object_url(near)
+            if osm_object:
                 match = await _lookup_osm_object(*osm_object)
                 lat = match["latitude"]
                 lon = match["longitude"]
                 center_name = match["name"]
+            elif coords := _parse_coordinates(near):
+                lat, lon = coords
             elif _is_relative_location(near):
                 raise ToolError(
                     f"'{near.strip()}' is a relative location, and this server "
@@ -1176,6 +1133,10 @@ def register(mcp: FastMCP) -> None:
             nearby_towns_limit, cfg.max_nearby_towns, cfg.max_nearby_towns
         )
         payload["nearby_towns_radius_m"] = cfg.nearby_towns_radius_m
-        payload["nearby_towns"] = await _nearby_towns(lat, lon, towns_n, center_name)
+        try:
+            payload["nearby_towns"] = await _nearby_towns(lat, lon, towns_n, center_name)
+        except ToolError as exc:
+            log.warning("Secondary nearby_towns Overpass lookup failed: %s", exc)
+            payload["nearby_towns"] = []
 
         return structured_result(log, "find_nearby_places", payload)

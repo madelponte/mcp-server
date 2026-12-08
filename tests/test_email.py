@@ -364,6 +364,35 @@ def test_reply_to_must_match_allowlist(monkeypatch, tool_fns):
     assert "reply_to" in str(exc.value).lower()
 
 
+@pytest.mark.parametrize(
+    "bad_addr",
+    [
+        "localuser,a@corp.com",
+        "evil@attacker.test,a@corp.com",
+        "foo;a@corp.com",
+        "<a@corp.com>",
+        '"a,b"@corp.com',
+        "group:a@corp.com",
+        "a(comment)@corp.com",
+        "a\x00@corp.com",
+        "a\r\n@corp.com",
+        "a@corp..com",
+        "a@.corp.com",
+        "a@corp.com.",
+    ],
+)
+def test_recipient_rejects_rfc5322_delimiters_and_allowlist_bypass(
+    monkeypatch, tool_fns, bad_addr
+):
+    monkeypatch.setattr(email_mod.cfg, "allowed_recipients", "corp.com")
+    _capture_send(monkeypatch)
+    fn = tool_fns["send_email"]
+    with pytest.raises(ToolError):
+        run(fn(recipients=[bad_addr], subject="hi", body="yo"))
+    with pytest.raises(ToolError):
+        run(fn(recipients=["ok@corp.com"], reply_to=bad_addr, subject="hi", body="yo"))
+
+
 def test_attachment_growth_after_stat_is_bounded(monkeypatch, tmp_path):
     path = tmp_path / "growing.bin"
     path.write_bytes(b"small")
@@ -457,3 +486,56 @@ def test_smtp_send_uses_verifying_tls_context(monkeypatch):
         email_tool._send(EmailMessage(), ["a@b.co"])
         ctx = seen["contexts"][-1]
         assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+
+
+def test_jail_attachment_path_catches_oserror_and_does_not_expand_tilde(tmp_path, monkeypatch):
+    """#30: OSError/RuntimeError in _jail_attachment_path raises ToolError without leaking root, and ~ isn't expanded."""
+    secret_root = tmp_path / "secret_jail_dir"
+    secret_root.mkdir()
+    monkeypatch.delenv("HOME", raising=False)
+    with pytest.raises(ToolError) as exc:
+        email_mod._jail_attachment_path("~/outside.txt", secret_root)
+    assert "secret_jail_dir" not in str(exc.value)
+
+    # Simulate ENAMETOOLONG / ELOOP / EACCES during resolve()
+    def boom_resolve(self, *args, **kwargs):
+        raise OSError(36, f"File name too long: {secret_root}/x")
+
+    monkeypatch.setattr(email_mod.Path, "resolve", boom_resolve)
+    with pytest.raises(ToolError) as exc2:
+        email_mod._jail_attachment_path("a" * 500, secret_root)
+    assert "secret_jail_dir" not in str(exc2.value)
+
+
+def test_build_message_omits_blank_to_header_when_to_is_empty():
+    """#30: When all `to` recipients are filtered out and only cc/bcc remain, omit To:."""
+    msg = email_mod._build_message(
+        [],
+        ["cc@example.com"],
+        "Subject",
+        "Body",
+    )
+    assert "To" not in msg
+    assert msg["Cc"] == "cc@example.com"
+
+
+def test_send_email_raises_tool_error_if_all_recipients_refused_in_return_map(
+    monkeypatch, tool_fns
+):
+    """#42: Even if _send returns all recipients refused without raising, send_email raises ToolError."""
+    monkeypatch.setattr(email_mod.cfg, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(email_mod.cfg, "from_address", "bot@example.com")
+    monkeypatch.setattr(email_mod.cfg, "allowed_recipients", "")
+    monkeypatch.setattr(
+        email_mod,
+        "_send",
+        lambda msg, rcpts: {rcpts[0]: (550, b"user unknown")},
+    )
+    with pytest.raises(ToolError, match="All recipients were refused"):
+        run(
+            tool_fns["send_email"](
+                recipients=["nobody@example.com"],
+                subject="Hi",
+                body="Test",
+            )
+        )

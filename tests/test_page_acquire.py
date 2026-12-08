@@ -637,8 +637,308 @@ def test_host_failure_table_is_bounded(monkeypatch):
     page_acquire._open_circuits.clear()
     monkeypatch.setattr(page_acquire, "_MAX_TRACKED_HOSTS", 10)
     monkeypatch.setattr(page_acquire.cfg, "circuit_breaker_enabled", True)
+    monkeypatch.setattr(page_acquire.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(page_acquire.cfg, "circuit_breaker_failure_threshold", 1)
     for i in range(50):
         page_acquire._record_browser_failure(f"https://h{i}.test/x")
-    assert len(page_acquire._host_failures) <= 10
+    assert len(page_acquire._host_failures) == 10
+    assert len(page_acquire._open_circuits) <= 10
     page_acquire._host_failures.clear()
     page_acquire._open_circuits.clear()
+
+
+def test_waiter_tracking_isolated_across_sequential_tasks(monkeypatch):
+    """Exiting waiters from task1 must not keep task2 alive after task2's waiter cancels."""
+    import asyncio
+    from tools import page_acquire
+
+    call = 0
+    task2_cancelled = False
+    task1_release = asyncio.Event()
+
+    async def fake_acquire(url):
+        nonlocal call, task2_cancelled
+        call += 1
+        if call == 1:
+            await task1_release.wait()
+            return _artifact("<main><p>first</p></main>")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            task2_cancelled = True
+            raise
+
+    monkeypatch.setattr(page_acquire, "_acquire_page", fake_acquire)
+
+    async def scenario():
+        url = "https://e.test/reused"
+        w1 = asyncio.create_task(page_acquire.acquire_page(url))
+        w2 = asyncio.create_task(page_acquire.acquire_page(url))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task1 = page_acquire._acquire_inflight[url]
+        assert page_acquire._acquire_waiters[task1] == 2
+
+        # Finish task1; its done callback pops _acquire_inflight before w1/w2
+        # resume and run their finally blocks.
+        task1_release.set()
+        await asyncio.sleep(0)
+
+        w3 = asyncio.create_task(page_acquire.acquire_page(url))
+        await asyncio.sleep(0)
+        w3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w3
+        await asyncio.sleep(0.01)
+        assert await w1
+        assert await w2
+        assert task2_cancelled is True
+        assert url not in page_acquire._acquire_inflight
+        assert page_acquire._acquire_waiters == {}
+
+    asyncio.run(scenario())
+
+
+def test_acquire_page_does_not_reuse_already_done_task(monkeypatch):
+    import asyncio
+    from tools import page_acquire
+
+    async def fresh(url):
+        return _artifact("<main><p>fresh</p></main>")
+
+    monkeypatch.setattr(page_acquire, "_acquire_page", fresh)
+
+    async def scenario():
+        url = "https://e.test/stale"
+        stale = asyncio.create_task(asyncio.sleep(0))
+        await stale
+        page_acquire._acquire_inflight[url] = stale
+        out = await page_acquire.acquire_page(url)
+        assert out["text"] == "<main><p>fresh</p></main>"
+
+    asyncio.run(scenario())
+
+
+def test_reddit_oembed_is_direct_only_and_never_uses_flaresolverr(monkeypatch):
+    url = "https://www.reddit.com/oembed?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fpython%2Fcomments%2Fabc%2Ft%2F"
+    assert pa._known_direct_url(url) is True
+
+    async def direct_timeout(*args, **kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct_timeout)
+    monkeypatch.setattr(
+        pa, "_render_with_flaresolverr", lambda u: pytest.fail("FlareSolverr used for oEmbed")
+    )
+    with pytest.raises(pa.PageAcquisitionError, match="TimeoutError"):
+        run(pa.acquire_page(url))
+
+    async def direct_html_403(*args, **kwargs):
+        return 403, {}, b"", "text/html", True
+
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct_html_403)
+    with pytest.raises(pa.UnexpectedResourceHTMLError) as exc:
+        run(pa.acquire_page(url))
+    assert exc.value.status == 403
+
+
+def test_redirect_to_pdf_returning_html_challenge_triggers_document_recovery(monkeypatch):
+    """#17: Extensionless URL redirecting to .pdf with HTML challenge must not cache challenge."""
+    async def direct(*args, **kwargs):
+        return (
+            403,
+            {},
+            b"<html><body>Verify that you are human</body></html>",
+            "text/html",
+            False,
+            "https://example.com/files/report.pdf",
+        )
+
+    seen_urls = []
+
+    async def document_firecrawl(url):
+        seen_urls.append(url)
+        result = _artifact(
+            "# Quarterly Report\n\nRevenue increased steadily across all regions this quarter.\n\n"
+            "Margins expanded as operating costs declined year over year.",
+            via="firecrawl",
+            ctype="text/markdown",
+        )
+        result["url"] = url
+        result["resource_kind"] = "document_text"
+        return result
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", document_firecrawl)
+    out = run(pa.acquire_page("https://example.com/download?id=99"))
+    assert seen_urls == ["https://example.com/files/report.pdf"]
+    assert out["resource_kind"] == "document_text"
+    assert out["url"] == "https://example.com/files/report.pdf"
+
+
+@pytest.mark.parametrize("status", [404, 410, 451])
+def test_authoritative_html_error_at_document_url_skips_firecrawl(monkeypatch, status):
+    """#18: 404/410/451 HTML at a .pdf URL must not spend Firecrawl credits."""
+    async def direct(*args, **kwargs):
+        return (
+            status,
+            {},
+            b"<html><body><h1>Not Found</h1></body></html>",
+            "text/html",
+            False,
+            "https://example.com/missing.pdf",
+        )
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(
+        pa,
+        "_render_document_with_firecrawl",
+        lambda url: pytest.fail("Firecrawl should not be called on authoritative HTTP error"),
+    )
+    out = run(pa.acquire_page("https://example.com/missing.pdf"))
+    assert out["status"] == status
+    assert out["resource_kind"] == "html_at_document_url"
+
+
+def test_firecrawl_document_rejects_markdown_soft_404_with_probe_status(monkeypatch):
+    """#18: _firecrawl_document must pass probe_status and Markdown type so soft-404s are rejected."""
+    async def direct(*args, **kwargs):
+        return 403, {}, b"<html><body>Challenge</body></html>", "text/html", False
+
+    async def document_firecrawl(url):
+        result = _artifact(
+            "# Page Not Found\n\nThe requested document does not exist.",
+            via="firecrawl",
+            ctype="text/markdown",
+        )
+        result["url"] = url
+        result["title"] = "Page Not Found | Site"
+        result["resource_kind"] = "document_text"
+        return result
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", document_firecrawl)
+    with pytest.raises(pa.PageAcquisitionError, match="soft_404_after_http_403"):
+        run(pa.acquire_page("https://example.com/report.pdf"))
+
+
+def test_hedged_fetch_wakes_firecrawl_immediately_when_browser_fails(monkeypatch):
+    """#23: Fast FlareSolverr failure must not wait for the full hedge delay."""
+    import time
+
+    async def direct(*args, **kwargs):
+        return 200, {}, b"", "text/html", True
+
+    async def browser(url):
+        raise RuntimeError("FlareSolverr crashed")
+
+    async def firecrawl(url):
+        res = _artifact(
+            "<main><h1>Recovered</h1><p>" + ("Useful text. " * 20) + "</p></main>",
+            via="firecrawl",
+        )
+        res["url"] = url
+        return res
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa.cfg, "firecrawl_hedge_enabled", True)
+    monkeypatch.setattr(pa.cfg, "firecrawl_hedge_delay_seconds", 30.0)
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(pa, "_render_with_flaresolverr", browser)
+    monkeypatch.setattr(pa, "_render_with_firecrawl", firecrawl)
+
+    start = time.monotonic()
+    out = run(pa.acquire_page("https://example.com/fast-fail"))
+    elapsed = time.monotonic() - start
+    assert out["via"] == "firecrawl"
+    assert elapsed < 2.0
+
+
+def test_firecrawl_helpers_reraise_ssrf_and_download_too_large(monkeypatch):
+    """#23: SSRFError and DownloadTooLargeError must propagate out of Firecrawl helpers."""
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+
+    async def boom_ssrf(url):
+        raise pa.SSRFError("private IP")
+
+    async def boom_size(url):
+        raise pa.DownloadTooLargeError("too large")
+
+    monkeypatch.setattr(pa, "_render_with_firecrawl", boom_ssrf)
+    with pytest.raises(pa.SSRFError):
+        run(pa._firecrawl("https://example.com/a"))
+
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", boom_ssrf)
+    with pytest.raises(pa.SSRFError):
+        run(pa._firecrawl_document("https://example.com/a.pdf"))
+
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", boom_size)
+    with pytest.raises(pa.DownloadTooLargeError):
+        run(pa._firecrawl_document("https://example.com/a.pdf"))
+
+
+def test_disabled_flaresolverr_reads_html_in_single_direct_get(monkeypatch):
+    """#44: With FlareSolverr disabled, HTML is fetched in one GET (no second _httpx_fetch)."""
+    import tools.web_fetch as wf
+
+    seen_kwargs = []
+
+    async def direct(url, **kwargs):
+        seen_kwargs.append(kwargs)
+        html = b"<main><h1>Title</h1><p>" + (b"Useful body words. " * 20) + b"</p></main>"
+        return 200, {}, html, "text/html", True, url
+
+    async def forbidden_httpx_fetch(*args, **kwargs):
+        raise AssertionError("_httpx_fetch must not be called for a second GET")
+
+    monkeypatch.setattr(pa.cfg, "flaresolverr_url", "")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(wf, "_httpx_fetch", forbidden_httpx_fetch)
+
+    out = run(pa.acquire_page("https://example.com/no-fs"))
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0].get("read_html") is True
+    assert out["via"] == "direct"
+    assert "Useful body words." in out["text"]
+
+
+def test_circuit_breaker_skips_tracking_without_firecrawl_and_bounds_per_host_urls(
+    monkeypatch, caplog
+):
+    """#38: Without Firecrawl configured, failures aren't tracked/logged; per-host URLs are bounded."""
+    import logging
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "")
+    monkeypatch.setattr(pa.cfg, "circuit_breaker_failure_threshold", 1)
+    with caplog.at_level(logging.WARNING, logger="tools.page_acquire"):
+        pa._record_browser_failure("https://example.com/a")
+    assert pa._host_failures == {}
+    assert pa._open_circuits == {}
+    assert "Opening FlareSolverr circuit" not in caplog.text
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_MAX_TRACKED_URLS_PER_HOST", 5)
+    monkeypatch.setattr(pa.cfg, "circuit_breaker_failure_threshold", 3)
+    for i in range(20):
+        pa._record_browser_failure(f"https://busy.example/p/{i}")
+    assert len(pa._host_failures["busy.example"]) == 5
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://old.reddit.com/r/python/",
+        "https://np.reddit.com/r/python/comments/abc/t/",
+        "https://m.reddit.com/r/python/",
+        "https://redd.it/abc",
+    ],
+)
+def test_firecrawl_excludes_all_reddit_subdomains(monkeypatch, url):
+    """#40: Firecrawl exclusion must cover old/np/m.reddit.com and redd.it, not just www."""
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    fetched, error = run(pa._firecrawl(url))
+    assert fetched is None
+    assert error == "Firecrawl does not support Reddit"

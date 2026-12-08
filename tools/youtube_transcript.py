@@ -15,6 +15,7 @@ import re
 from urllib.parse import urlparse, parse_qs
 
 import anyio
+import requests
 from fastmcp.exceptions import ToolError
 
 # Compatible with youtube-transcript-api >= 1.0.0
@@ -30,7 +31,7 @@ from youtube_transcript_api._errors import (
 
 from config import youtube_settings as cfg
 from .cache import TTLCache
-from .serialize import redact_secrets
+from .serialize import redact_secrets, url_credential_secrets
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ def _extract_video_id(url_or_id: str) -> str:
     if _VIDEO_ID_RE.match(s):
         return s
 
-    if not s.startswith(("http://", "https://")):
+    if not s.lower().startswith(("http://", "https://")):
         s = "https://" + s
 
     parsed = urlparse(s)
@@ -84,7 +85,7 @@ def _extract_video_id(url_or_id: str) -> str:
             if _VIDEO_ID_RE.match(candidate):
                 return candidate
 
-        m = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})", path)
+        m = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})(?:/|$)", path)
         if m:
             return m.group(1)
 
@@ -105,7 +106,7 @@ def is_youtube_video_url(url: str) -> bool:
     couldn't actually handle.
     """
     s = (url or "").strip()
-    if not s.startswith(("http://", "https://")):
+    if not s.lower().startswith(("http://", "https://")):
         return False
     try:
         _extract_video_id(s)
@@ -125,22 +126,39 @@ def _format_timestamp(seconds: float) -> str:
     return f"{m}:{s:02d}"
 
 
-def _build_client() -> YouTubeTranscriptApi:
+_DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
+
+
+class _TimeoutSession(requests.Session):
+    """requests.Session that enforces a default timeout when callers omit one."""
+
+    def __init__(self, timeout: float = _DEFAULT_HTTP_TIMEOUT_SECONDS) -> None:
+        super().__init__()
+        self._default_timeout = timeout
+
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._default_timeout)
+        return super().request(*args, **kwargs)
+
+
+def _build_client(http_client: requests.Session | None = None) -> YouTubeTranscriptApi:
     if cfg.webshare_proxy_username and cfg.webshare_proxy_password:
         return YouTubeTranscriptApi(
             proxy_config=WebshareProxyConfig(
                 proxy_username=cfg.webshare_proxy_username,
                 proxy_password=cfg.webshare_proxy_password,
-            )
+            ),
+            http_client=http_client,
         )
     if cfg.http_proxy_url:
         return YouTubeTranscriptApi(
             proxy_config=GenericProxyConfig(
                 http_url=cfg.http_proxy_url,
                 https_url=cfg.http_proxy_url,
-            )
+            ),
+            http_client=http_client,
         )
-    return YouTubeTranscriptApi()
+    return YouTubeTranscriptApi(http_client=http_client)
 
 
 async def fetch_transcript(
@@ -178,24 +196,25 @@ async def fetch_transcript(
         if cached is not None:
             return cached
 
-        client = _build_client()
-
-        # Try preferred languages first, then fall back to anything available.
+        session = _TimeoutSession()
         try:
-            fetched = await anyio.to_thread.run_sync(
-                functools.partial(client.fetch, video_id, languages=lang_list)
-            )
-        except NoTranscriptFound:
+            client = _build_client(http_client=session)
+
+            # Fetch the available transcript list once, then pick a preferred
+            # language or fall back to any available track without a second list()
+            # network round-trip.
             transcript_list = await anyio.to_thread.run_sync(
                 functools.partial(client.list, video_id)
             )
-            any_transcript = None
-            for t in transcript_list:
-                any_transcript = t
-                break
-            if any_transcript is None:
-                raise
-            fetched = await anyio.to_thread.run_sync(any_transcript.fetch)
+            try:
+                transcript = transcript_list.find_transcript(lang_list)
+            except NoTranscriptFound:
+                transcript = next(iter(transcript_list), None)
+                if transcript is None:
+                    raise
+            fetched = await anyio.to_thread.run_sync(transcript.fetch)
+        finally:
+            session.close()
 
         snippets = list(fetched)
         if not snippets:
@@ -223,15 +242,6 @@ async def fetch_transcript(
 
         body = "\n".join(lines) if include_ts else " ".join(lines)
 
-        truncated_note = ""
-        max_chars = cfg.max_characters
-        if max_chars and len(body) > max_chars:
-            body = body[:max_chars].rsplit(" ", 1)[0] + " …"
-            truncated_note = (
-                f"\n\n[Note: transcript truncated to {max_chars} characters "
-                "by tool configuration.]"
-            )
-
         header = (
             f"Transcript for YouTube video {video_id}\n"
             f"Language: {language} ({language_code}) — {kind}\n"
@@ -240,7 +250,10 @@ async def fetch_transcript(
             "---"
         )
 
-        result = f"{header}\n{body}{truncated_note}"
+        # Return the full transcript; fetch_page applies `query=` filtering
+        # before enforcing the combined max_characters / max_page_chars cap
+        # with structured `truncated` / `next_offset` paging metadata.
+        result = f"{header}\n{body}"
         _transcript_cache.set(cache_key, result)
         return result
 
@@ -268,6 +281,8 @@ async def fetch_transcript(
         detail = redact_secrets(
             exc,
             cfg.webshare_proxy_password,
+            cfg.webshare_proxy_username,
             cfg.http_proxy_url,
+            *url_credential_secrets(cfg.http_proxy_url),
         )
         raise ToolError(f"Error fetching transcript: {type(exc).__name__}: {detail}")

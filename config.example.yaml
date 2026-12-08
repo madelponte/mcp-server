@@ -274,6 +274,8 @@ stock:
   request_timeout: 15
   # Cache responses this many seconds (0 disables).
   cache_ttl_seconds: 60
+  # Maximum cached stock responses (0 = unbounded).
+  cache_max_entries: 512
   # The max_* values below are upper bounds, not fixed amounts. get_company_data
   # lets the model request a smaller range per call (periods / news_items /
   # insider_weeks / history_bars); anything larger is clamped so a response

@@ -18,7 +18,6 @@ from tools.fetch_page import (
     _is_contentless,
 )
 from tools.reddit import (
-    _normalize_reddit_url,
     _reddit_oauth_url,
     _reddit_rss_url,
     _reddit_oembed_url,
@@ -289,24 +288,7 @@ def test_format_match_windows_multiple_labels():
     assert "one" in out and "two" in out
 
 
-# --------------------------- _normalize_reddit_url ---------------------------
-
-def test_normalize_reddit_url_appends_json():
-    out = _normalize_reddit_url("https://www.reddit.com/r/python/comments/abc/title")
-    assert out.endswith(".json")
-    assert "www.reddit.com" in out
-
-
-def test_normalize_reddit_url_subdomain():
-    out = _normalize_reddit_url("https://old.reddit.com/r/x/comments/abc/title/")
-    assert out.endswith(".json")
-
-
-def test_normalize_reddit_url_already_json():
-    url = "https://www.reddit.com/r/x/comments/abc/title.json"
-    assert _normalize_reddit_url(url).endswith(".json")
-    assert _normalize_reddit_url(url).count(".json") == 1
-
+# --------------------------- Reddit representation URLs ---------------------------
 
 def test_reddit_representation_urls():
     url = "https://www.reddit.com/r/python/comments/abc/title/?context=3"
@@ -323,16 +305,6 @@ def test_reddit_listing_representation_urls():
     assert _reddit_rss_url(url) == (
         "https://www.reddit.com/r/python/search.rss?q=asyncio&restrict_sr=1"
     )
-
-
-def test_normalize_reddit_url_non_reddit_unchanged():
-    url = "https://example.com/r/python/comments/abc"
-    assert _normalize_reddit_url(url) == url
-
-
-def test_normalize_reddit_url_lookalike_unchanged():
-    url = "https://notreddit.com/r/x/comments/abc"
-    assert _normalize_reddit_url(url) == url
 
 
 def test_reddit_oembed_url_uses_post_url_not_json_endpoint():
@@ -410,6 +382,10 @@ def test_reddit_rss_retired_latch_opens_and_expires(monkeypatch):
 @pytest.mark.parametrize("fetched, retired", [
     ({"status": 429, "text": ""}, False),
     ({"status": 503, "text": "<html>down</html>"}, False),
+    # Per-URL 400/404 HTML errors must not poison the global 6-hour RSS latch.
+    ({"status": 404, "text": ""}, False),
+    ({"status": 404, "text": "<html>Not Found</html>"}, False),
+    ({"status": 400, "text": ""}, False),
     # Reddit answers unknown subreddits/posts and search feeds with Atom errors.
     ({"status": 404, "text": "<?xml version='1.0'?><feed xmlns='x'></feed>"}, False),
     ({"status": 403, "text": "<?xml version='1.0'?><feed xmlns='x'></feed>"}, False),
@@ -426,8 +402,11 @@ def test_rss_response_means_retired(fetched, retired):
 @pytest.mark.parametrize("url, expected", [
     ("https://www.reddit.com/r/python/search?q=x", True),
     ("https://www.reddit.com/search/?q=x", True),
+    ("https://www.reddit.com/user/alice/search?q=x", True),
     ("https://www.reddit.com/r/python/", False),
-    ("https://www.reddit.com/r/python/comments/abc/search/", True),
+    ("https://www.reddit.com/r/search/", False),
+    ("https://www.reddit.com/u/search/", False),
+    ("https://www.reddit.com/r/python/comments/abc/search/", False),
 ])
 def test_is_reddit_search_url(url, expected):
     assert rd._is_reddit_search_url(url) is expected
@@ -629,6 +608,39 @@ def test_compact_reddit_json_extracts_post_and_comments():
 def test_compact_reddit_json_passthrough_for_unexpected_shape():
     data = {"unexpected": True}
     assert _compact_reddit_json(data) == data
+
+
+def test_compact_reddit_json_compacts_oauth_listing():
+    """#28: OAuth subreddit/user listings are compacted into {items, items_returned}."""
+    listing = {
+        "kind": "Listing",
+        "data": {
+            "children": [
+                {
+                    "kind": "t3",
+                    "data": {
+                        "id": "p1",
+                        "title": "Python 3.15 released",
+                        "author": "guido",
+                        "subreddit": "Python",
+                        "score": 500,
+                        "num_comments": 42,
+                        "permalink": "/r/Python/comments/p1/python_315/",
+                        "url": "https://python.org",
+                        "selftext": "Release highlights here.",
+                        "created_utc": 1700000000,
+                    },
+                }
+            ]
+        },
+    }
+    compact = _compact_reddit_json(listing)
+    assert compact["items_returned"] == 1
+    assert compact["items"][0]["title"] == "Python 3.15 released"
+    assert compact["items"][0]["text"] == "Release highlights here."
+    text, lookup, _searchable = rd.reddit_query_text(compact)
+    assert "Python 3.15 released" in text
+    assert lookup["item-1"]["citation_url"] == "https://www.reddit.com/r/Python/comments/p1/python_315/"
 
 
 def test_compact_reddit_rss_extracts_post_and_comments(monkeypatch):

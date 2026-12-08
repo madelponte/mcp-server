@@ -18,7 +18,7 @@ import smtplib
 import ssl
 from email.errors import HeaderWriteError
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, getaddresses
 from pathlib import Path
 from typing import Annotated
 
@@ -40,11 +40,24 @@ log = logging.getLogger(__name__)
 # failure for a successful send. A partial send (some recipients accepted, some
 # refused) is reported as data, not raised — see below.
 
-# Deliberately permissive: a real address-syntax check (RFC 5322) is not worth
-# the complexity here. We only reject the obvious junk (missing '@', whitespace,
-# empty local/domain part) up front so a typo fails fast with a clear message;
-# the SMTP server is the real authority on whether an address is deliverable.
-_ADDR_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Reject whitespace, ASCII control characters, and RFC 5322 address/header
+# delimiters (commas, semicolons, angle brackets, quotes, comments, etc.) so a
+# single recipient string cannot smuggle multiple addresses past max_recipients
+# or EMAIL_ALLOWED_RECIPIENTS. The SMTP server remains the authority on
+# deliverability.
+_ADDR_RE = re.compile(
+    r"^[^\s@,;<>()\[\]\\\":\x00-\x1f\x7f]+"
+    r"@[^\s@,;<>()\[\]\\\":\x00-\x1f\x7f.]+"
+    r"(?:\.[^\s@,;<>()\[\]\\\":\x00-\x1f\x7f.]+)+$"
+)
+
+
+def _is_valid_address(addr: str) -> bool:
+    """Return True iff `addr` is a single bare addr-spec safe for MIME headers."""
+    if not addr or not _ADDR_RE.match(addr):
+        return False
+    parsed = getaddresses([addr])
+    return len(parsed) == 1 and parsed[0] == ("", addr)
 
 
 def _normalize_recipients(recipients: list[str] | None) -> tuple[list[str], list[str]]:
@@ -64,7 +77,7 @@ def _normalize_recipients(recipients: list[str] | None) -> tuple[list[str], list
         if key in seen:
             continue
         seen.add(key)
-        if _ADDR_RE.match(addr):
+        if _is_valid_address(addr):
             valid.append(addr)
         else:
             invalid.append(addr)
@@ -170,21 +183,30 @@ def _attachment_root() -> Path | None:
 def _jail_attachment_path(raw: str, root: Path) -> Path:
     """Resolve ``raw`` inside ``root``; reject symlink/absolute escapes.
 
-    Error messages do not echo the caller-supplied path so a probe for
-    ``/etc/passwd`` cannot confirm that a file exists outside the jail.
+    Error messages do not echo the caller-supplied path or ``root`` so a probe
+    for ``/etc/passwd`` cannot confirm that a file exists outside the jail.
     """
     text = str(raw or "").strip()
     if not text:
         raise ToolError("Attachment path is empty.")
-    candidate = Path(text).expanduser()
-    if not candidate.is_absolute():
-        candidate = root / candidate
-    resolved = candidate.resolve(strict=False)
     try:
-        resolved.relative_to(root)
-    except ValueError:
-        raise ToolError("Attachment path is outside EMAIL_ATTACHMENT_ROOT.")
-    if not resolved.is_file():
+        # Never call .expanduser() on caller input: `~` must not resolve
+        # outside EMAIL_ATTACHMENT_ROOT (and fails with RuntimeError if HOME is unset).
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve(strict=False)
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            raise ToolError("Attachment path is outside EMAIL_ATTACHMENT_ROOT.")
+        if not resolved.is_file():
+            raise ToolError(
+                "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
+            )
+    except ToolError:
+        raise
+    except (OSError, ValueError, RuntimeError):
         raise ToolError(
             "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
         )
@@ -264,7 +286,8 @@ def _build_message(
     from_addr = (cfg.from_address or cfg.username).strip()
     from_name = (cfg.from_name or "").strip()
     msg["From"] = formataddr((from_name, from_addr)) if from_name else from_addr
-    msg["To"] = ", ".join(to_recipients)
+    if to_recipients:
+        msg["To"] = ", ".join(to_recipients)
     if cc_recipients:
         msg["Cc"] = ", ".join(cc_recipients)
     if reply_to:
@@ -399,7 +422,7 @@ def register(mcp: FastMCP) -> None:
         Returns JSON {status, subject, recipients:{to,cc,bcc},
         attempted_recipients, accepted_recipients, refused_recipients,
         invalid_recipients, dropped_recipients, attachments, dropped}.
-        status is "sent", "partial", or "failed".
+        status is "sent" or "partial".
 
         :param subject: The email subject line.
         :param body: The plain-text message body.
@@ -453,7 +476,7 @@ def register(mcp: FastMCP) -> None:
         )
 
         reply_to = (reply_to or "").strip() or None
-        if reply_to and not _ADDR_RE.match(reply_to):
+        if reply_to and not _is_valid_address(reply_to):
             raise ToolError(f"`reply_to` is not a valid email address: {reply_to}")
         allowlist = _recipient_allowlist()
         if reply_to and not _recipient_allowed(reply_to, allowlist):
@@ -551,6 +574,11 @@ def register(mcp: FastMCP) -> None:
         refused = _format_refused(refused_raw)
         refused_set = {r["address"].lower() for r in refused}
         accepted = [a for a in envelope_recipients if a.lower() not in refused_set]
+        if refused and not accepted:
+            raise ToolError(
+                "All recipients were refused by the server: "
+                + to_json({"refused_recipients": refused})
+            )
         payload: dict = {
             "status": "partial" if refused else "sent",
             "subject": subject,
@@ -580,6 +608,4 @@ def register(mcp: FastMCP) -> None:
                 for e in invalid + duplicate_dropped + not_allowed_dropped + over_limit_dropped
             ],
         }
-        if refused and not accepted:
-            payload["status"] = "failed"
         return structured_result(log, "send_email", payload)

@@ -8,6 +8,7 @@ offline. FlareSolverr and Firecrawl fallbacks are disabled unless a test needs t
 import json
 from base64 import b64encode
 
+import httpx
 import pytest
 from fastmcp.exceptions import ToolError
 
@@ -39,6 +40,7 @@ def disable_fallbacks_and_truncation(monkeypatch):
     monkeypatch.setattr(fp.cfg, "reddit_archive_api_url", "")
     monkeypatch.setattr(rd, "_reddit_rss_retired_until", 0.0)
     monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(0, 8))
+    monkeypatch.setattr(rd, "_reddit_oauth_cache", rd.TTLCache(0, 8))
     monkeypatch.setattr(rd, "_ARCHIVE_TIMEOUT_RETRY_SECONDS", 0)
 
 
@@ -64,9 +66,9 @@ def inline_fetch_page_thread_offloads(monkeypatch):
 
 
 def _fetched(text=None, *, status=200, content_type="text/html",
-             body=None, via="direct", blocked=False):
+             body=None, via="direct", blocked=False, url=None):
     return {
-        "url": "https://example.com",
+        "url": url,
         "status": status,
         "content_type": content_type,
         "text": text,
@@ -78,7 +80,10 @@ def _fetched(text=None, *, status=200, content_type="text/html",
 
 def _patch_fetch(monkeypatch, result):
     async def fake_fetch(url):
-        return result if not callable(result) else result(url)
+        out = result if not callable(result) else result(url)
+        if isinstance(out, dict) and out.get("url") is None:
+            return {**out, "url": url}
+        return out
 
     monkeypatch.setattr(fp, "_acquire_page", fake_fetch)
 
@@ -1754,3 +1759,315 @@ def test_youtube_transcript_respects_offset(monkeypatch, tool_fns):
     assert out["content"] == "ABCDEFGHIJ"
     assert out["offset"] == 10
     assert "truncated" not in out
+
+
+# --------------------------- Reddit OAuth & archive redirects / token (#11) ---------------------------
+
+def test_reddit_token_rejects_null_access_token(monkeypatch, patch_httpx):
+    rd._invalidate_reddit_token()
+    monkeypatch.setattr(rd.cfg, "reddit_client_id", "cid")
+    monkeypatch.setattr(rd.cfg, "reddit_client_secret", "csec")
+    monkeypatch.setattr(rd.cfg, "reddit_user_agent", "test-ua/1.0")
+    patch_httpx(lambda req: httpx.Response(200, json={"access_token": None, "expires_in": 3600}))
+    with pytest.raises(RuntimeError, match="empty access token"):
+        run(rd._reddit_token())
+    assert rd._reddit_access_token is None
+
+
+def test_reddit_oauth_follows_redirect_and_invalidates_token_on_401(monkeypatch, patch_httpx):
+    rd._invalidate_reddit_token()
+    monkeypatch.setattr(rd.cfg, "reddit_client_id", "cid")
+    monkeypatch.setattr(rd.cfg, "reddit_client_secret", "csec")
+    monkeypatch.setattr(rd.cfg, "reddit_user_agent", "test-ua/1.0")
+    rd._reddit_access_token = "tok-1"
+    rd._reddit_access_token_expires_at = rd.time.monotonic() + 3600
+    rd._reddit_access_token_credentials = ("cid", "csec")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/comments/abc":
+            return httpx.Response(
+                302,
+                headers={"location": "/r/python/comments/abc/title"},
+            )
+        if request.url.path == "/comments/revoked":
+            return httpx.Response(401, text="Unauthorized")
+        return httpx.Response(200, json=[{"kind": "Listing"}, {"kind": "Listing"}])
+
+    patch_httpx(handler)
+    out = run(rd._fetch_reddit_oauth("https://www.reddit.com/comments/abc"))
+    assert out["status"] == 200
+    assert out["url"].endswith("/r/python/comments/abc/title")
+
+    # HTTP 401 must purge the cached token so the next call refreshes.
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        run(rd._fetch_reddit_oauth("https://www.reddit.com/comments/revoked"))
+    assert rd._reddit_access_token is None
+
+
+def test_reddit_archive_follows_same_host_redirect_and_blocks_cross_host(monkeypatch, patch_httpx):
+    monkeypatch.setattr(rd.cfg, "reddit_archive_api_url", "https://archive.example/api")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("ids") == "evil":
+            return httpx.Response(302, headers={"location": "https://evil.other/leak"})
+        if request.url.path == "/api/posts/search":
+            return httpx.Response(301, headers={"location": "https://archive.example/v2/posts/search"})
+        return httpx.Response(200, json={"data": [{"id": "abc"}]})
+
+    patch_httpx(handler)
+    _url, data = run(rd._reddit_archive_get_once("/posts/search", {"ids": "abc"}))
+    assert data == [{"id": "abc"}]
+
+    with pytest.raises(RuntimeError, match="unexpected host"):
+        run(rd._reddit_archive_get_once("/posts/search", {"ids": "evil"}))
+
+
+def test_reddit_oauth_listing_is_compacted_and_cached_across_offsets(monkeypatch, tool_fns):
+    """#28: OAuth listings support query= and reuse cache when paging with offset=."""
+    monkeypatch.setattr(rd.cfg, "reddit_client_id", "cid")
+    monkeypatch.setattr(rd.cfg, "reddit_client_secret", "csec")
+    monkeypatch.setattr(rd.cfg, "reddit_user_agent", "ua/1.0")
+    monkeypatch.setattr(rd, "_reddit_oauth_cache", rd.TTLCache(300, 8))
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 80)
+
+    calls = 0
+
+    async def fake_oauth(url):
+        nonlocal calls
+        calls += 1
+        listing = {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "p1",
+                            "title": "AsyncIO deep dive",
+                            "author": "alice",
+                            "subreddit": "Python",
+                            "score": 100,
+                            "permalink": "/r/Python/comments/p1/asyncio/",
+                            "selftext": "Event loop internals and structured concurrency.",
+                        },
+                    }
+                ]
+            },
+        }
+        return {
+            "url": "https://oauth.reddit.com/r/Python/hot",
+            "status": 200,
+            "content_type": "application/json",
+            "text": json.dumps(listing),
+            "bytes": None,
+            "via": "reddit_oauth",
+            "blocked_detected": False,
+        }
+
+    monkeypatch.setattr(rd, "_fetch_reddit_oauth", fake_oauth)
+    page1 = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/Python/")))
+    assert page1["truncated"] is True
+    page2 = json.loads(
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.reddit.com/r/Python/",
+                offset=page1["next_offset"],
+            )
+        )
+    )
+    assert calls == 1  # second page served from OAuth cache
+    assert page2["offset"] == page1["next_offset"]
+
+    # Query matching works on compacted OAuth listings too.
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 10000)
+    q = json.loads(
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.reddit.com/r/Python/",
+                query="concurrency",
+            )
+        )
+    )
+    assert q["match_count"] == 1
+    assert calls == 1
+
+
+def test_youtube_max_characters_does_not_block_query_and_sets_truncated(monkeypatch, tool_fns):
+    """#28: youtube.max_characters truncates via _set_content AFTER query= filtering."""
+    monkeypatch.setattr(fp.youtube_settings, "max_characters", 40)
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 100000)
+
+    async def fake_transcript(url, force_timestamps=False):
+        return (
+            "Transcript for YouTube video abc\n---\n"
+            + ("filler words " * 20)
+            + "\n[5:00] secret needle at the end"
+        )
+
+    monkeypatch.setattr(fp, "fetch_transcript", fake_transcript)
+    # Without query: truncated to youtube.max_characters with next_offset set.
+    full = json.loads(run(tool_fns["fetch_page"](url="https://www.youtube.com/watch?v=dQw4w9WgXcQ")))
+    assert full["truncated"] is True
+    assert full["next_offset"] == 40
+    assert "query=" in full["note"]
+
+    # With query: finds needle past char 40, and does NOT contradictorily suggest query=.
+    found = json.loads(
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                query="needle",
+            )
+        )
+    )
+    assert found["match_count"] == 1
+    assert "query=" not in (found.get("note") or "")
+
+
+def test_truncation_hints_do_not_suggest_unsupported_or_active_params(monkeypatch, tool_fns):
+    """#28: Documents never suggest section=; active section=/query= aren't re-suggested."""
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 40)
+
+    # Document without query: suggests query=, NOT section=.
+    fetched_doc = _fetched(content_type="application/pdf", body=b"%PDF-1.4")
+    _patch_fetch(monkeypatch, fetched_doc)
+    monkeypatch.setattr(fp, "_tika_extract", lambda data, url, **kw: "A" * 200)
+    doc_out = json.loads(run(tool_fns["fetch_page"](url="https://example.com/a.pdf")))
+    assert doc_out["truncated"] is True
+    assert "query=" in doc_out["note"]
+    assert "section=" not in doc_out["note"]
+
+    # Document with query: suggests neither query= nor section=.
+    doc_q = json.loads(run(tool_fns["fetch_page"](url="https://example.com/a.pdf", query="A")))
+    assert doc_q["truncated"] is True
+    assert "query=" not in doc_q["note"]
+    assert "section=" not in doc_q["note"]
+
+    # HTML section without query: suggests query=, NOT section=.
+    html = "<article><h2>Overview</h2><p>" + ("Long sentence. " * 20) + "</p></article>"
+    _patch_fetch(monkeypatch, _fetched(text=html))
+    sec_out = json.loads(run(tool_fns["fetch_page"](url="https://example.com/p", section="Overview")))
+    assert sec_out["truncated"] is True
+    assert "query=" in sec_out["note"]
+    assert "section=" not in sec_out["note"]
+
+    # HTML with query: suggests section=, NOT query=.
+    q_out = json.loads(run(tool_fns["fetch_page"](url="https://example.com/p", query="Long")))
+    assert q_out["truncated"] is True
+    assert "query=" not in q_out["note"]
+    assert "section=" in q_out["note"]
+
+
+def test_structured_and_section_modes_skip_full_markdown_render(monkeypatch, tool_fns):
+    """#44: Structured and section modes must parse HTML once without calling _render_text_mode."""
+    html = (
+        "<html><head><title>Doc</title></head><body><article>"
+        "<h1>Intro</h1><p>Intro body text here.</p>"
+        "<h2>Details</h2><p>Detailed body text here.</p>"
+        "</article></body></html>"
+    )
+    _patch_fetch(monkeypatch, _fetched(text=html))
+
+    def forbidden_render(*args, **kwargs):
+        raise AssertionError("_render_text_mode should not run for structured/section modes")
+
+    monkeypatch.setattr(fp, "_render_text_mode", forbidden_render)
+
+    structured = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/doc", mode="structured"))
+    )
+    assert structured["format"] == "structured"
+    assert structured["content"]["title"] == "Doc"
+
+    section = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/doc", section="Details"))
+    )
+    assert section["format"] == "section"
+    assert "Detailed body text here." in section["content"]
+
+
+def test_structured_mode_respects_max_enrich_headings_above_40(monkeypatch, tool_fns):
+    """#46: max_enrich_headings > 40 must not be silently truncated at 40 in web_extract."""
+    headings = "".join(f"<h2>Heading {i}</h2><p>Body {i}.</p>" for i in range(1, 51))
+    html = f"<html><body><article>{headings}</article></body></html>"
+    _patch_fetch(monkeypatch, _fetched(text=html))
+    monkeypatch.setattr(fp.cfg, "max_enrich_headings", 50)
+
+    out = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/many", mode="structured"))
+    )
+    assert len(out["content"]["headings"]) == 50
+    assert len(out["content"]["toc"]) == 50
+
+
+def test_reddit_archive_cache_enforces_max_item_bytes(monkeypatch):
+    """#45: Oversized Arctic Shift archive entries must not be stored in _reddit_archive_cache."""
+    monkeypatch.setattr(rd.cfg, "cache_max_item_bytes", 50)
+    monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(60, 16))
+    small = ({"via": "arctic_shift"}, {"post": {"title": "hi"}})
+    big = ({"via": "arctic_shift"}, {"post": {"title": "x" * 200}})
+    rd._cache_reddit_archive("small", small)
+    rd._cache_reddit_archive("big", big)
+    assert rd._reddit_archive_cache.get("small") is not None
+    assert rd._reddit_archive_cache.get("big") is None
+
+
+def test_fetch_page_validates_mode_before_youtube_and_rejects_bool_offset(monkeypatch, tool_fns):
+    """#41: Invalid mode fails even for YouTube URLs; bool offset is treated as 0 (not 1)."""
+    with pytest.raises(ToolError, match="Invalid mode"):
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                mode="bogus",
+            )
+        )
+
+    _patch_fetch(monkeypatch, _fetched(text="<html><body><article><p>ABCDEF</p></article></body></html>"))
+    out = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/p", offset=True))
+    )
+    assert out["content"].startswith("ABCDEF")
+    assert "offset" not in out
+
+
+def test_reddit_edge_cases_anchor_escape_auth_unquote_and_created_utc(monkeypatch, patch_httpx):
+    """#41: Escape {#...} in Reddit bodies, handle blank-username Basic auth, unquote segments, guard created_utc."""
+    text, _lookup, _segs = rd.reddit_query_text(
+        {
+            "post": {"title": "Post", "selftext": "## Fake heading {#post}\nReal body {#fake}"},
+            "comments": [{"author": "alice", "body": "Look {#comment-99}"}],
+        }
+    )
+    assert "{#fake}" not in text
+    assert "{#comment-99}" not in text
+    assert "## Fake heading { #post}" in text
+
+    # Percent-encoded '+' in multi-subreddit URL must be unquoted and rejected.
+    with pytest.raises(RuntimeError, match="multi-subreddit"):
+        rd._reddit_archive_listing_plan("https://www.reddit.com/r/python%2Blearnpython/")
+
+    # Blank-username Basic auth (https://:secret@host) must still send Authorization header.
+    seen_auth = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization"))
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "a", "subreddit": "python", "title": "Bad ts", "created_utc": "not-a-number"},
+                    {"id": "b", "subreddit": "python", "title": "NaN ts", "created_utc": "NaN"},
+                    {"id": "c", "subreddit": "python", "title": "Good ts", "created_utc": 1700000000},
+                ]
+            },
+        )
+
+    patch_httpx(handler)
+    monkeypatch.setattr(rd.cfg, "reddit_archive_api_url", "https://:secretpass@archive.example/api")
+    monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(0, 8))
+    _fetched_meta, compact = run(
+        rd._fetch_reddit_archive_listing("https://www.reddit.com/r/python/")
+    )
+    assert seen_auth and seen_auth[0] and seen_auth[0].startswith("Basic ")
+    assert compact["items"][0]["title"] == "Good ts"
+    assert len(compact["items"]) == 3
