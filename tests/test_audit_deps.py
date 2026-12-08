@@ -138,3 +138,24 @@ def test_repo_idle_fails_under_fail_on_stale(tmp_path, monkeypatch):
 
     assert audit_deps.main(["-r", str(req), "--fail-on", "stale"]) == 1
     assert audit_deps.main(["-r", str(req), "--fail-on", "vulnerable"]) == 0
+
+
+def test_pypi_lookup_error_does_not_crash_and_fails_closed(tmp_path, monkeypatch, capsys):
+    """#46: PyPI errors are reported per-package instead of crashing pool.map and fail closed."""
+    req = tmp_path / "requirements.txt"
+    req.write_text("demo==1.0.0\n", encoding="utf-8")
+
+    def boom(url, *args, **kwargs):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(audit_deps, "get_json", boom)
+    monkeypatch.setattr(audit_deps, "osv_report", lambda name, ver: ([], ""))
+
+    rc_stale = audit_deps.main(["-r", str(req), "--repos", "off", "--fail-on", "stale"])
+    out = capsys.readouterr().out
+    assert rc_stale == 1
+    assert "PyPI lookup failed" in out
+    assert "OUTDATED" not in out
+
+    rc_none = audit_deps.main(["-r", str(req), "--repos", "off", "--fail-on", "none"])
+    assert rc_none == 0

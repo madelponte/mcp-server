@@ -1956,3 +1956,57 @@ def test_truncation_hints_do_not_suggest_unsupported_or_active_params(monkeypatc
     assert q_out["truncated"] is True
     assert "query=" not in q_out["note"]
     assert "section=" in q_out["note"]
+
+
+def test_structured_and_section_modes_skip_full_markdown_render(monkeypatch, tool_fns):
+    """#44: Structured and section modes must parse HTML once without calling _render_text_mode."""
+    html = (
+        "<html><head><title>Doc</title></head><body><article>"
+        "<h1>Intro</h1><p>Intro body text here.</p>"
+        "<h2>Details</h2><p>Detailed body text here.</p>"
+        "</article></body></html>"
+    )
+    _patch_fetch(monkeypatch, _fetched(text=html))
+
+    def forbidden_render(*args, **kwargs):
+        raise AssertionError("_render_text_mode should not run for structured/section modes")
+
+    monkeypatch.setattr(fp, "_render_text_mode", forbidden_render)
+
+    structured = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/doc", mode="structured"))
+    )
+    assert structured["format"] == "structured"
+    assert structured["content"]["title"] == "Doc"
+
+    section = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/doc", section="Details"))
+    )
+    assert section["format"] == "section"
+    assert "Detailed body text here." in section["content"]
+
+
+def test_structured_mode_respects_max_enrich_headings_above_40(monkeypatch, tool_fns):
+    """#46: max_enrich_headings > 40 must not be silently truncated at 40 in web_extract."""
+    headings = "".join(f"<h2>Heading {i}</h2><p>Body {i}.</p>" for i in range(1, 51))
+    html = f"<html><body><article>{headings}</article></body></html>"
+    _patch_fetch(monkeypatch, _fetched(text=html))
+    monkeypatch.setattr(fp.cfg, "max_enrich_headings", 50)
+
+    out = json.loads(
+        run(tool_fns["fetch_page"](url="https://example.com/many", mode="structured"))
+    )
+    assert len(out["content"]["headings"]) == 50
+    assert len(out["content"]["toc"]) == 50
+
+
+def test_reddit_archive_cache_enforces_max_item_bytes(monkeypatch):
+    """#45: Oversized Arctic Shift archive entries must not be stored in _reddit_archive_cache."""
+    monkeypatch.setattr(rd.cfg, "cache_max_item_bytes", 50)
+    monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(60, 16))
+    small = ({"via": "arctic_shift"}, {"post": {"title": "hi"}})
+    big = ({"via": "arctic_shift"}, {"post": {"title": "x" * 200}})
+    rd._cache_reddit_archive("small", small)
+    rd._cache_reddit_archive("big", big)
+    assert rd._reddit_archive_cache.get("small") is not None
+    assert rd._reddit_archive_cache.get("big") is None

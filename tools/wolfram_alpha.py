@@ -21,6 +21,7 @@ from fastmcp.tools import ToolResult
 
 from config import wolfram_settings as cfg
 from .cache import TTLCache
+from .http_pool import AsyncClientPool
 from .output_schemas import WOLFRAM_OUTPUT_SCHEMA
 from .serialize import log_call, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
@@ -42,16 +43,12 @@ _result_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 # The Wolfram endpoint is often queried in short bursts. Reuse a loop-local
 # AsyncClient so repeated calls keep the connection pool warm. Include the
 # current AsyncClient class id for test isolation when httpx is monkeypatched.
-_http_clients: dict[tuple[int, int], httpx.AsyncClient] = {}
+_client_pool = AsyncClientPool("Wolfram", log=log)
+_http_clients = _client_pool.clients
 
 
 def _http_client() -> httpx.AsyncClient:
-    key = (id(asyncio.get_running_loop()), id(httpx.AsyncClient))
-    client = _http_clients.get(key)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient()
-        _http_clients[key] = client
-    return client
+    return _client_pool.get()
 
 
 async def close_clients() -> None:
@@ -60,12 +57,7 @@ async def close_clients() -> None:
     Called from the server's lifespan shutdown (``server.run_http``); see
     ``close_clients`` in ``web_fetch`` for the rationale.
     """
-    for client in list(_http_clients.values()):
-        try:
-            await client.aclose()
-        except Exception:
-            log.exception("Failed to close a shared Wolfram client.")
-    _http_clients.clear()
+    await _client_pool.aclose()
 
 
 # --------------------------- Response structuring ---------------------------

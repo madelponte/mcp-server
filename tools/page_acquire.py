@@ -16,6 +16,8 @@ from collections import defaultdict
 from typing import Any
 from urllib.parse import urlparse
 
+import anyio
+
 from config import web_search_settings as cfg
 from .page_quality import PageAssessment, PageVerdict, assess_page
 from .web_fetch import (
@@ -484,21 +486,26 @@ async def _acquire_page(url: str) -> dict:
 
     await _assert_url_allowed(url)
     direct_only = _known_direct_url(url)
+    # When FlareSolverr is disabled, read HTML bodies in the initial direct GET
+    # instead of aborting the probe stream and issuing a second HTTP GET.
+    read_html = not direct_only and not cfg.flaresolverr_url
     probe_error: str | None = None
     probe_url = url
+    probe_kwargs: dict[str, Any] = {
+        "timeout": (
+            cfg.http_timeout_seconds
+            if (direct_only or read_html)
+            else cfg.direct_probe_timeout_seconds
+        ),
+        "user_agent": cfg.user_agent,
+        "verify_ssl": cfg.verify_ssl,
+        "max_bytes": cfg.max_download_bytes,
+    }
+    if read_html:
+        probe_kwargs["read_html"] = True
     try:
         status, _headers, body, ctype, is_html, probe_url = _unpack_direct_probe(
-            await _direct_resource_fetch(
-                url,
-                timeout=(
-                    cfg.http_timeout_seconds
-                    if direct_only
-                    else cfg.direct_probe_timeout_seconds
-                ),
-                user_agent=cfg.user_agent,
-                verify_ssl=cfg.verify_ssl,
-                max_bytes=cfg.max_download_bytes,
-            ),
+            await _direct_resource_fetch(url, **probe_kwargs),
             url,
         )
     except (SSRFError, DownloadTooLargeError):
@@ -508,6 +515,13 @@ async def _acquire_page(url: str) -> dict:
         if direct_only:
             raise PageAcquisitionError(
                 f"Direct resource fetch failed: {probe_error}"
+            ) from exc
+        if not cfg.flaresolverr_url:
+            recovered, firecrawl_error = await _firecrawl(url, probe_status=None)
+            if recovered is not None:
+                return recovered
+            raise PageAcquisitionError(
+                f"Direct HTML fetch failed: {probe_error}; {firecrawl_error}"
             ) from exc
         # A type probe is an optimization, not a prerequisite. Sites commonly
         # stall or drop non-browser clients; assume an ordinary web page and
@@ -522,7 +536,9 @@ async def _acquire_page(url: str) -> dict:
         # fetch_page's normal HTTP-error invariant will surface it as an error.
         # In particular, do not let FlareSolverr/Firecrawl turn a branded error
         # page into a successful-looking 200 artifact.
-        return _direct_result(probe_url, status, body, ctype)
+        return await anyio.to_thread.run_sync(
+            _direct_result, probe_url, status, body, ctype
+        )
 
     renderer_probe_status = status if status >= 400 else None
 
@@ -540,7 +556,9 @@ async def _acquire_page(url: str) -> dict:
         raise UnexpectedResourceHTMLError(status)
 
     if not is_html:
-        fetched = _direct_result(probe_url, status, body, ctype)
+        fetched = await anyio.to_thread.run_sync(
+            _direct_result, probe_url, status, body, ctype
+        )
         if fetched["resource_kind"] == "html_at_document_url":
             if status in _AUTHORITATIVE_HTML_ERROR_STATUSES:
                 return fetched
@@ -557,34 +575,14 @@ async def _acquire_page(url: str) -> dict:
             _cache_page(url, fetched)
         return fetched
 
-    # FlareSolverr is optional operationally. With it disabled, the direct probe
-    # intentionally becomes a normal direct fetch rather than making HTML unreadable.
+    # FlareSolverr is optional operationally. With it disabled, `_direct_resource_fetch`
+    # already streamed the HTML body in the single initial GET above (`read_html=True`).
     if not cfg.flaresolverr_url:
-        from .web_fetch import _httpx_fetch
-
-        try:
-            status, _headers, body, ctype, final_url = _unpack_httpx_fetch(
-                await _httpx_fetch(
-                    url, cfg.http_timeout_seconds, cfg.user_agent, cfg.verify_ssl,
-                    cfg.max_download_bytes,
-                ),
-                probe_url,
-            )
-        except (SSRFError, DownloadTooLargeError):
-            raise
-        except Exception as exc:
-            direct_error = _error_detail(exc)
-            recovered, firecrawl_error = await _firecrawl(
-                url, probe_status=renderer_probe_status
-            )
-            if recovered is not None:
-                return recovered
-            raise PageAcquisitionError(
-                f"Direct HTML fetch failed: {direct_error}; {firecrawl_error}"
-            ) from exc
-        fetched = _direct_result(final_url, status, body, ctype)
+        fetched = await anyio.to_thread.run_sync(
+            _direct_result, probe_url, status, body, ctype
+        )
         assessment = await _assess(
-            fetched, final_url, probe_status=renderer_probe_status
+            fetched, probe_url, probe_status=renderer_probe_status
         )
         if _accepted(assessment):
             _cache_page(url, fetched)

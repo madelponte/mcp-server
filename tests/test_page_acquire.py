@@ -875,3 +875,28 @@ def test_firecrawl_helpers_reraise_ssrf_and_download_too_large(monkeypatch):
     monkeypatch.setattr(pa, "_render_document_with_firecrawl", boom_size)
     with pytest.raises(pa.DownloadTooLargeError):
         run(pa._firecrawl_document("https://example.com/a.pdf"))
+
+
+def test_disabled_flaresolverr_reads_html_in_single_direct_get(monkeypatch):
+    """#44: With FlareSolverr disabled, HTML is fetched in one GET (no second _httpx_fetch)."""
+    import tools.web_fetch as wf
+
+    seen_kwargs = []
+
+    async def direct(url, **kwargs):
+        seen_kwargs.append(kwargs)
+        html = b"<main><h1>Title</h1><p>" + (b"Useful body words. " * 20) + b"</p></main>"
+        return 200, {}, html, "text/html", True, url
+
+    async def forbidden_httpx_fetch(*args, **kwargs):
+        raise AssertionError("_httpx_fetch must not be called for a second GET")
+
+    monkeypatch.setattr(pa.cfg, "flaresolverr_url", "")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(wf, "_httpx_fetch", forbidden_httpx_fetch)
+
+    out = run(pa.acquire_page("https://example.com/no-fs"))
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0].get("read_html") is True
+    assert out["via"] == "direct"
+    assert "Useful body words." in out["text"]

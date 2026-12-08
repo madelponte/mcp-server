@@ -28,6 +28,12 @@ from tools.stock_data import (
 from conftest import run
 
 
+@pytest.fixture(autouse=True)
+def _clear_stock_cache(monkeypatch):
+    """Isolate stock tests from cross-test TTLCache hits."""
+    monkeypatch.setattr(stock, "_cache", TTLCache(60, 512))
+
+
 # --------------------------- safe coercion ---------------------------
 
 def test_safe_float():
@@ -914,3 +920,75 @@ def test_get_company_data_propagates_cancelled_error(monkeypatch, tool_fns):
     fn = tool_fns["get_company_data"]
     with pytest.raises(asyncio.CancelledError):
         run(fn(symbol=["AAPL", "MSFT"], sections=["quote"]))
+
+
+def test_yfinance_results_are_cached(monkeypatch):
+    """#44: Repeated yfinance fetches reuse the TTLCache instead of hitting Yahoo again."""
+    calls = 0
+
+    class FakeTicker:
+        info = {"longName": "Apple Inc.", "symbol": "AAPL", "sector": "Technology"}
+
+    def fake_ticker(sym):
+        nonlocal calls
+        calls += 1
+        return FakeTicker()
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", fake_ticker)
+    first = stock._yfinance_profile("AAPL")
+    second = stock._yfinance_profile("AAPL")
+    assert first == second
+    assert calls == 1
+
+
+def test_obvious_uppercase_ticker_skips_search_with_allcaps_name_fallback(monkeypatch):
+    """#44: Canonical uppercase tickers skip search, while all-caps names still resolve on empty data."""
+    search_calls = []
+
+    def fake_search(query, limit):
+        search_calls.append(query)
+        if query == "APPLE":
+            return [{"symbol": "AAPL", "description": "Apple Inc", "type": "Common Stock"}], [], "finnhub"
+        return [], [], "finnhub"
+
+    monkeypatch.setattr(stock, "_search_symbols", fake_search)
+    assert _resolve_symbol("AAPL") == ("AAPL", None)
+    assert search_calls == []
+
+    # All-caps company name ("APPLE") falls back to search when initial sections fail.
+    def fake_quote(symbol, opts):
+        if symbol == "AAPL":
+            return {"provider": "x", "symbol": "AAPL", "price": 200.0}, []
+        return None, ["no data"]
+
+    monkeypatch.setitem(stock._SECTION_FETCHERS, "quote", fake_quote)
+    payload = run(
+        stock._fetch_company(
+            "APPLE", ["quote"], "income", "annual", None, None, None, None, None, "1d"
+        )
+    )
+    assert payload["symbol"] == "AAPL"
+    assert payload["resolved_from"]["query"] == "APPLE"
+    assert search_calls == ["APPLE"]
+
+
+def test_stock_close_clients_closes_tracked_sessions(monkeypatch):
+    """#45: close_clients() closes every tracked thread-local requests.Session."""
+    closed = []
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(stock.requests, "Session", FakeSession)
+    run(stock.close_clients())
+    s1 = stock._session_for_thread()
+    assert stock._session_for_thread() is s1
+    run(stock.close_clients())
+    assert s1 in closed
+    s2 = stock._session_for_thread()
+    assert s2 is not s1
+    run(stock.close_clients())

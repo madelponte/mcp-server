@@ -18,7 +18,9 @@ post is gone and no copy survives.
 """
 
 import asyncio
+from http import cookiejar
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -31,14 +33,17 @@ from bs4 import BeautifulSoup
 
 from config import web_search_settings as cfg
 from .cache import TTLCache
+from .http_pool import AsyncClientPool
 from .serialize import to_json
 from .page_acquire import UnexpectedResourceHTMLError, acquire_page as _acquire_page
 from .web_extract import _markdown_from_soup, _plain_text_from_soup
 from .web_fetch import (
     DownloadTooLargeError,
+    _NullCookiePolicy,
     _decode_body,
     _iter_bounded_bytes,
     _redact_backend_secrets,
+    _utf8_byte_size_exceeds,
 )
 from .web_search import (
     _BRAVE_SAFESEARCH,
@@ -47,6 +52,36 @@ from .web_search import (
     _resolve_optional_choice,
     _resolve_search_lang,
 )
+
+
+log = logging.getLogger(__name__)
+
+_client_pool = AsyncClientPool("Reddit", log=log)
+_http_clients = _client_pool.clients
+
+
+def _http_client() -> httpx.AsyncClient:
+    verify_ssl = cfg.verify_ssl
+    return _client_pool.get(
+        verify_ssl,
+        lambda: httpx.AsyncClient(
+            verify=verify_ssl,
+            cookies=cookiejar.CookieJar(policy=_NullCookiePolicy()),
+        ),
+    )
+
+
+async def close_clients() -> None:
+    """Close every pooled Reddit/archive client and drop the pool."""
+    await _client_pool.aclose()
+
+
+def _cache_reddit_archive(cache_key: str, result: tuple[dict, Any]) -> None:
+    """Cache an archive result only when it fits within cache_max_item_bytes."""
+    limit = cfg.cache_max_item_bytes
+    if limit > 0 and _utf8_byte_size_exceeds(to_json(result[1]), limit):
+        return
+    _reddit_archive_cache.set(cache_key, result)
 
 
 # ---------------------------------------------------------------------------
@@ -229,19 +264,6 @@ def _is_reddit_search_url(url: str) -> bool:
         and segments[0] in {"r", "u", "user"}
         and segments[2] == "search"
     )
-
-
-def _normalize_reddit_url(url: str) -> str:
-    """Return the legacy unauthenticated JSON representation of a Reddit URL."""
-    if not is_reddit_url(url):
-        return url
-    p = urlparse(url)
-    path = p.path or "/"
-    if path.endswith("/"):
-        path = path[:-1]
-    if not path.endswith(".json"):
-        path = path + ".json"
-    return urlunparse((p.scheme or "https", "www.reddit.com", path, "", p.query, ""))
 
 
 def _reddit_clean_path(url: str) -> str:
@@ -559,19 +581,19 @@ async def _reddit_token() -> str:
         ):
             return _reddit_access_token
 
-        async with httpx.AsyncClient(verify=cfg.verify_ssl) as client:
-            try:
-                response = await client.post(
-                    _REDDIT_TOKEN_URL,
-                    auth=(client_id, client_secret),
-                    data={"grant_type": "client_credentials"},
-                    headers={"User-Agent": user_agent, "Accept": "application/json"},
-                    timeout=cfg.http_timeout_seconds,
-                )
-            except httpx.RequestError as exc:
-                raise RuntimeError(
-                    f"Reddit OAuth network error: {exc.__class__.__name__} - {str(exc)[:200]}"
-                ) from exc
+        client = _http_client()
+        try:
+            response = await client.post(
+                _REDDIT_TOKEN_URL,
+                auth=(client_id, client_secret),
+                data={"grant_type": "client_credentials"},
+                headers={"User-Agent": user_agent, "Accept": "application/json"},
+                timeout=cfg.http_timeout_seconds,
+            )
+        except httpx.RequestError as exc:
+            raise RuntimeError(
+                f"Reddit OAuth network error: {exc.__class__.__name__} - {str(exc)[:200]}"
+            ) from exc
         if response.status_code >= 400:
             # Distinguish auth failures from other server errors
             if response.status_code in (401, 403):
@@ -612,38 +634,38 @@ async def _fetch_reddit_oauth(url: str) -> dict:
     status = 0
     ctype = "application/json"
     chunks: list[bytes] = []
-    async with httpx.AsyncClient(verify=cfg.verify_ssl) as client:
-        for _ in range(_MAX_REDDIT_REDIRECTS + 1):
-            async with client.stream(
-                "GET", current, headers=headers, timeout=cfg.http_timeout_seconds
-            ) as response:
-                location = response.headers.get("location")
-                if response.is_redirect and location:
-                    next_url = str(response.url.join(location))
-                    parsed_next = urlparse(next_url)
-                    if (
-                        parsed_next.scheme != "https"
-                        or (parsed_next.hostname or "").lower() != "oauth.reddit.com"
-                    ):
-                        raise RuntimeError(
-                            f"Reddit OAuth redirected to unexpected host: {next_url}"
-                        )
-                    current = next_url
-                    continue
-                chunks = []
-                error_msg = (
-                    f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
-                    "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
-                )
-                async for chunk in _iter_bounded_bytes(
-                    response, cfg.max_download_bytes, error_msg
+    client = _http_client()
+    for _ in range(_MAX_REDDIT_REDIRECTS + 1):
+        async with client.stream(
+            "GET", current, headers=headers, timeout=cfg.http_timeout_seconds
+        ) as response:
+            location = response.headers.get("location")
+            if response.is_redirect and location:
+                next_url = str(response.url.join(location))
+                parsed_next = urlparse(next_url)
+                if (
+                    parsed_next.scheme != "https"
+                    or (parsed_next.hostname or "").lower() != "oauth.reddit.com"
                 ):
-                    chunks.append(chunk)
-                status = response.status_code
-                ctype = response.headers.get("content-type", "application/json")
-                break
-        else:
-            raise RuntimeError(f"Reddit OAuth exceeded {_MAX_REDDIT_REDIRECTS} redirects")
+                    raise RuntimeError(
+                        f"Reddit OAuth redirected to unexpected host: {next_url}"
+                    )
+                current = next_url
+                continue
+            chunks = []
+            error_msg = (
+                f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
+                "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
+            )
+            async for chunk in _iter_bounded_bytes(
+                response, cfg.max_download_bytes, error_msg
+            ):
+                chunks.append(chunk)
+            status = response.status_code
+            ctype = response.headers.get("content-type", "application/json")
+            break
+    else:
+        raise RuntimeError(f"Reddit OAuth exceeded {_MAX_REDDIT_REDIRECTS} redirects")
     if status == 401:
         _invalidate_reddit_token()
     if status >= 400:
@@ -792,53 +814,57 @@ async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
     base_host = (base.hostname or "").lower()
     chunks: list[bytes] = []
     try:
-        async with httpx.AsyncClient(verify=cfg.verify_ssl, auth=auth) as client:
-            for _ in range(_MAX_REDDIT_REDIRECTS + 1):
-                async with client.stream(
-                    "GET", current, headers=headers, timeout=cfg.http_timeout_seconds
-                ) as response:
-                    location = response.headers.get("location")
-                    if response.is_redirect and location:
-                        next_url = str(response.url.join(location))
-                        parsed_next = urlparse(next_url)
-                        if (
-                            parsed_next.scheme not in ("http", "https")
-                            or (parsed_next.hostname or "").lower() != base_host
-                        ):
-                            raise RuntimeError(
-                                f"Archive redirected to unexpected host: {next_url}"
-                            )
-                        current = next_url
-                        continue
-                    status = response.status_code
-                    if status >= 400:
-                        detail = f"HTTP {status}"
-                        reset = response.headers.get("x-ratelimit-reset")
-                        if status == 429 and reset:
-                            detail += f", rate limit resets in {reset}s"
-                        body = b""
-                        async for chunk in response.aiter_bytes():
-                            body += chunk
-                            if len(body) > 4096:
-                                break
-                        error = _archive_error_text(body)
-                        if error:
-                            _raise_archive_error(error, f"{detail}, ")
-                        raise RuntimeError(detail)
-                    chunks = []
-                    error_msg = (
-                        f"Archive response exceeds the {cfg.max_download_bytes}-byte "
-                        "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
-                    )
-                    async for chunk in _iter_bounded_bytes(
-                        response, cfg.max_download_bytes, error_msg
+        client = _http_client()
+        for _ in range(_MAX_REDDIT_REDIRECTS + 1):
+            stream_kwargs: dict[str, Any] = {
+                "headers": headers,
+                "timeout": cfg.http_timeout_seconds,
+            }
+            if auth is not None:
+                stream_kwargs["auth"] = auth
+            async with client.stream("GET", current, **stream_kwargs) as response:
+                location = response.headers.get("location")
+                if response.is_redirect and location:
+                    next_url = str(response.url.join(location))
+                    parsed_next = urlparse(next_url)
+                    if (
+                        parsed_next.scheme not in ("http", "https")
+                        or (parsed_next.hostname or "").lower() != base_host
                     ):
-                        chunks.append(chunk)
-                    break
-            else:
-                raise RuntimeError(
-                    f"Archive exceeded {_MAX_REDDIT_REDIRECTS} redirects"
+                        raise RuntimeError(
+                            f"Archive redirected to unexpected host: {next_url}"
+                        )
+                    current = next_url
+                    continue
+                status = response.status_code
+                if status >= 400:
+                    detail = f"HTTP {status}"
+                    reset = response.headers.get("x-ratelimit-reset")
+                    if status == 429 and reset:
+                        detail += f", rate limit resets in {reset}s"
+                    body = b""
+                    async for chunk in response.aiter_bytes():
+                        body += chunk
+                        if len(body) > 4096:
+                            break
+                    error = _archive_error_text(body)
+                    if error:
+                        _raise_archive_error(error, f"{detail}, ")
+                    raise RuntimeError(detail)
+                chunks = []
+                error_msg = (
+                    f"Archive response exceeds the {cfg.max_download_bytes}-byte "
+                    "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
                 )
+                async for chunk in _iter_bounded_bytes(
+                    response, cfg.max_download_bytes, error_msg
+                ):
+                    chunks.append(chunk)
+                break
+        else:
+            raise RuntimeError(
+                f"Archive exceeded {_MAX_REDDIT_REDIRECTS} redirects"
+            )
     except httpx.RequestError as exc:
         raise RuntimeError(
             f"network error: {exc.__class__.__name__} - {str(exc)[:200]}"
@@ -967,7 +993,7 @@ async def _fetch_reddit_archive_post(url: str) -> tuple[dict, dict]:
     ordered.update(compact)
     result = (_archive_fetched(post_url), ordered)
     if tree_error is None:
-        _reddit_archive_cache.set(cache_key, result)
+        _cache_reddit_archive(cache_key, result)
     return result
 
 
@@ -1057,10 +1083,8 @@ def _reddit_cached_result(url: str) -> tuple[dict, Any, str, list[str]] | None:
 def _cache_reddit_oauth(url: str, fetched: dict, compact: Any) -> None:
     """Cache a compacted OAuth result when it fits within cache_max_item_bytes."""
     limit = cfg.cache_max_item_bytes
-    if limit > 0:
-        size = len((fetched.get("text") or "").encode("utf-8"))
-        if size > limit:
-            return
+    if limit > 0 and _utf8_byte_size_exceeds(fetched.get("text") or "", limit):
+        return
     _reddit_oauth_cache.set(_reddit_oauth_url(url), (fetched, compact))
 
 
@@ -1198,7 +1222,7 @@ async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
         compact["unavailable"] = failures
     result = (_archive_fetched(request_url), compact)
     if not failures:
-        _reddit_archive_cache.set(cache_key, result)
+        _cache_reddit_archive(cache_key, result)
     return result
 
 

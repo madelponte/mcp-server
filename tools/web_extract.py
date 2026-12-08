@@ -338,14 +338,18 @@ def _page_description(
     return None
 
 
-def _structured_from_html(html: str, url: str, max_images: int = 10) -> dict:
+def _structured_from_html(
+    html: str, url: str, max_images: int = 10, max_headings: int = 40
+) -> dict:
     """Return a structured representation of the whole page."""
     soup = BeautifulSoup(html, "lxml")
     jsonld = _extract_jsonld(soup)
     title = _page_title(soup)
-    outline = _headings_outline(soup, base_url=url)
+    outline = _headings_outline(soup, max_items=max_headings, base_url=url)
     root = soup.find("article") or soup.find("main") or soup.body or soup
-    images = _prominent_image_records(soup, root, url, max_images=max_images)
+    images = _prominent_image_records(
+        soup, root, url, max_images=max_images, jsonld=jsonld
+    )
     out = {
         "url": url,
         "title": title,
@@ -361,7 +365,11 @@ def _structured_from_html(html: str, url: str, max_images: int = 10) -> dict:
 
 
 def _structured_section_from_html(
-    html: str, url: str, section: str, max_images: int = 10
+    html: str,
+    url: str,
+    section: str,
+    max_images: int = 10,
+    max_headings: int = 40,
 ) -> tuple[dict | None, list[str]]:
     """Structured metadata scoped to a single heading's subtree.
 
@@ -382,11 +390,13 @@ def _structured_section_from_html(
         ]
         return None, [a for a in available if a]
     anchor_records = _heading_anchor_records(soup, url)
-    outline = _section_outline(matched, anchor_records=anchor_records)
+    outline = _section_outline(
+        matched, max_items=max_headings, anchor_records=anchor_records
+    )
     root = soup.find("article") or soup.find("main") or soup.body or soup
     candidates = _section_image_candidates(matched)
     images = _prominent_image_records(
-        soup, root, url, max_images=max_images, candidates=candidates
+        soup, root, url, max_images=max_images, candidates=candidates, jsonld=jsonld
     )
     out = {
         "url": url,
@@ -476,7 +486,7 @@ def _image_src(img, base_url: str) -> str | None:
 
 
 def _metadata_image_descriptions(
-    soup: BeautifulSoup, base_url: str
+    soup: BeautifulSoup, base_url: str, jsonld: list | None = None
 ) -> tuple[dict[str, str], set[str]]:
     """Map OpenGraph/Twitter/JSON-LD image URLs to their supplied descriptions."""
     descriptions: dict[str, str] = {}
@@ -501,7 +511,8 @@ def _metadata_image_descriptions(
         elif key == "twitter:image:alt" and current.get("twitter"):
             descriptions[current["twitter"]] = value
 
-    for obj in _iter_jsonld_dicts(_extract_jsonld(soup)):
+    parsed_jsonld = jsonld if jsonld is not None else _extract_jsonld(soup)
+    for obj in _iter_jsonld_dicts(parsed_jsonld):
         kind = obj.get("@type")
         kinds = kind if isinstance(kind, list) else [kind]
         if "ImageObject" in kinds:
@@ -582,11 +593,12 @@ def _prominent_image_records(
     *,
     max_images: int = 10,
     candidates: list | None = None,
+    jsonld: list | None = None,
 ) -> list[tuple]:
     """Return ``(img, consumed_caption, public_record, marker)`` tuples."""
     if max_images <= 0:
         return []
-    metadata, metadata_urls = _metadata_image_descriptions(soup, base_url)
+    metadata, metadata_urls = _metadata_image_descriptions(soup, base_url, jsonld=jsonld)
     images = list(candidates) if candidates is not None else list(root.find_all("img"))
     records = []
     consumed_figures: set[int] = set()
@@ -822,14 +834,22 @@ def _resolve_citation_href(id_map: dict, href: str, base_url: str) -> str | None
     return None
 
 
-def _inline_link_urls(soup: BeautifulSoup, base_url: str) -> None:
+def _inline_link_urls(
+    soup: BeautifulSoup, base_url: str, links: list | None = None
+) -> None:
     """Rewrite each link's text to ``text (url)`` so the URL survives
     ``get_text()`` (which drops href attributes). In-page citation markers are
     resolved to their source URL first. Used by the plain-text *section* path,
     where links would otherwise lose their targets — so a fetched section's
-    references/citations stay followable. Mutates `soup`."""
+    references/citations stay followable. Mutates `soup`.
+
+    When ``links`` is supplied, only those ``<a>`` elements are rewritten while
+    ``id_map`` lookups still resolve against the full ``soup`` (so footnotes at
+    the bottom of the page remain reachable).
+    """
     id_map = None
-    for a in soup.find_all("a", href=True):
+    target_links = links if links is not None else soup.find_all("a", href=True)
+    for a in target_links:
         href = a["href"].strip()
         if href.startswith("#"):
             if id_map is None:
@@ -994,11 +1014,33 @@ def _section_outline(
     return outline
 
 
+def _section_links(matched, scope, soup: BeautifulSoup) -> list:
+    """Return ``<a href>`` elements inside ``matched``'s section (up to the next peer/higher heading)."""
+    matched_level = int(matched.name[1])
+    links = []
+    for el in matched.find_all_next():
+        if not _in_scope(el, scope, soup):
+            break
+        if _is_section_noise(el, matched):
+            continue
+        if el.name in _HEADING_TAGS:
+            try:
+                if int(el.name[1]) <= matched_level:
+                    break
+            except ValueError:
+                pass
+        if el.name == "a" and el.has_attr("href"):
+            links.append(el)
+    return links
+
+
 def _find_section(
     soup: BeautifulSoup,
     section: str,
     base_url: str = "",
     max_images: int = 10,
+    *,
+    anchor_records: dict[int, dict] | None = None,
 ) -> dict | None:
     """Locate a heading matching `section` and return text up to the next equal/higher heading.
 
@@ -1012,7 +1054,8 @@ def _find_section(
     if matched is None:
         return None
 
-    anchor_records = _heading_anchor_records(soup, base_url)
+    if anchor_records is None:
+        anchor_records = _heading_anchor_records(soup, base_url)
     matched_record = anchor_records[id(matched)]
     scope = _section_scope_root(soup, matched)
     _replace_prominent_images(
@@ -1025,8 +1068,9 @@ def _find_section(
     for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
         t.decompose()
 
-    # Make links in the section followable before the text is flattened.
-    _inline_link_urls(soup, base_url)
+    # Make links inside this section followable before the text is flattened,
+    # without scanning or mutating unrelated links elsewhere on the page.
+    _inline_link_urls(soup, base_url, links=_section_links(matched, scope, soup))
 
     matched_level = int(matched.name[1])
     matched_text = matched_record["text"]

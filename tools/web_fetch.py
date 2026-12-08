@@ -31,6 +31,7 @@ from bs4 import UnicodeDammit
 
 from config import web_search_settings as cfg
 from .cache import TTLCache
+from .http_pool import AsyncClientPool
 from .serialize import redact_secrets, url_credential_secrets
 
 log = logging.getLogger(__name__)
@@ -40,13 +41,12 @@ log = logging.getLogger(__name__)
 # alone is a sufficient key. See the README "Caching" section.
 _page_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 
-# Shared httpx clients for direct fetches, keyed by the `verify` setting (the
-# only client-construction option that varies). Reusing one client per setting
-# keeps a keep-alive connection pool warm across fetches — so an agent loop that
-# reads several pages from the same host reuses the TCP+TLS connection instead of
-# reopening it each time — while per-request headers/timeout still vary per call.
-# Built lazily so tests that patch `httpx.AsyncClient` are still honored.
-_fetch_clients: dict[bool, httpx.AsyncClient] = {}
+# Shared httpx clients for direct fetches and backend providers (FlareSolverr,
+# Firecrawl). Reusing clients keeps keep-alive connection pools warm across
+# fetches — while per-request headers/timeout still vary per call. Built lazily
+# via AsyncClientPool so tests that patch `httpx.AsyncClient` are still honored.
+_fetch_pool = AsyncClientPool("web_fetch", log=log)
+_fetch_clients = _fetch_pool.clients
 
 # Process-wide caps so a model that fans out many fetch_page calls cannot
 # stampede FlareSolverr, Tika, Firecrawl, or the direct-fetch pool. Recreated
@@ -58,17 +58,34 @@ _tika_sema_total: int | None = None
 _tika_lock = threading.Lock()
 
 
+def _utf8_byte_size_exceeds(text: str, limit: int) -> bool:
+    """Return True if ``text`` exceeds ``limit`` UTF-8 bytes without full-copy encoding."""
+    n = len(text)
+    if n > limit:
+        return True
+    if n * 4 <= limit or text.isascii():
+        return False
+    total = 0
+    chunk = 65536
+    for i in range(0, n, chunk):
+        total += len(text[i : i + chunk].encode("utf-8"))
+        if total > limit:
+            return True
+    return False
+
+
 def _cache_page(url: str, fetched: dict) -> None:
     """Cache a raw fetch only when one entry cannot dominate process memory."""
     limit = cfg.cache_max_item_bytes
     if limit > 0:
         body = fetched.get("bytes")
         if body is not None:
-            size = len(body)
+            if len(body) > limit:
+                return
         else:
-            size = len((fetched.get("text") or "").encode("utf-8"))
-        if size > limit:
-            return
+            text = fetched.get("text") or ""
+            if _utf8_byte_size_exceeds(text, limit):
+                return
     _page_cache.set(url, fetched)
 
 
@@ -90,15 +107,24 @@ def _fetch_client(verify_ssl: bool) -> httpx.AsyncClient:
     requests or MCP clients and the jar cannot grow unboundedly; the User-Agent,
     timeout, and Accept headers are supplied per-request by `_httpx_fetch`,
     since only `verify` must be fixed at construction time."""
-    client = _fetch_clients.get(verify_ssl)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient(
+    return _fetch_pool.get(
+        ("direct", verify_ssl),
+        lambda: httpx.AsyncClient(
             follow_redirects=False,
             verify=verify_ssl,
             cookies=cookiejar.CookieJar(policy=_NullCookiePolicy()),
-        )
-        _fetch_clients[verify_ssl] = client
-    return client
+        ),
+    )
+
+
+def _backend_client() -> httpx.AsyncClient:
+    """Return the shared httpx client for FlareSolverr / Firecrawl API calls."""
+    return _fetch_pool.get(
+        "backend",
+        lambda: httpx.AsyncClient(
+            cookies=cookiejar.CookieJar(policy=_NullCookiePolicy()),
+        ),
+    )
 
 
 def _capacity_limiter(name: str, total: int) -> anyio.CapacityLimiter:
@@ -128,19 +154,14 @@ def _tika_semaphore() -> threading.BoundedSemaphore:
 
 
 async def close_clients() -> None:
-    """Close every pooled direct-fetch client and drop the pool.
+    """Close every pooled direct-fetch / backend client and drop the pool.
 
     Called from the server's lifespan shutdown (``server.run_http``) so the
     keep-alive connections are released on a graceful stop instead of only at
     process exit. Safe to call when the pool is empty or a client is already
     closed.
     """
-    for client in list(_fetch_clients.values()):
-        try:
-            await client.aclose()
-        except Exception:
-            log.exception("Failed to close a shared direct-fetch client.")
-    _fetch_clients.clear()
+    await _fetch_pool.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -264,17 +285,6 @@ def _sniff_document_bytes(body: bytes | None) -> bool:
             or b"mimetypeapplication/vnd.oasis.opendocument" in sample
         )
     return False
-
-
-def _declared_textlike(ctype: str) -> bool:
-    """True when the Content-Type header declares a text/HTML/XML/JSON body."""
-    ctype = (ctype or "").lower()
-    return (
-        ctype.startswith("text/")
-        or "json" in ctype
-        or "xml" in ctype
-        or "html" in ctype
-    )
 
 
 def _generic_binary_ctype(ctype: str) -> bool:
@@ -650,7 +660,7 @@ async def _assert_url_allowed(url: str) -> None:
         # worker thread. Production keeps DNS off the event loop.
         getaddrinfo = socket.getaddrinfo
         if getattr(getaddrinfo, "__module__", "") == "socket":
-            infos = await asyncio.to_thread(getaddrinfo, host, None)
+            infos = await anyio.to_thread.run_sync(getaddrinfo, host, None)
         else:
             infos = getaddrinfo(host, None)
     except socket.gaierror as e:
@@ -1020,6 +1030,35 @@ def _chromium_network_error_code(html: str) -> str | None:
     return None
 
 
+@asynccontextmanager
+async def _stream_with_redirects(
+    url: str, timeout: float, user_agent: str, verify_ssl: bool
+):
+    """Stream ``GET url`` with manual SSRF-validated redirects, yielding ``(resp, final_url)``."""
+    headers = {
+        "User-Agent": user_agent,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "application/json;q=0.9,application/pdf;q=0.9,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    async with _limit("direct", cfg.max_concurrent_direct_fetches):
+        client = _fetch_client(verify_ssl)
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            async with client.stream("GET", current, headers=headers, timeout=timeout) as resp:
+                _assert_peer_allowed(current, resp)
+                location = resp.headers.get("location")
+                if resp.is_redirect and location:
+                    current = str(resp.url.join(location))
+                    await _assert_url_allowed(current)
+                    continue
+                yield resp, current
+                return
+        raise RuntimeError(f"Exceeded {MAX_REDIRECTS} redirects fetching {url!r}")
+
+
 async def _httpx_fetch(
     url: str, timeout: float, user_agent: str, verify_ssl: bool, max_bytes: int = 0
 ) -> tuple[int, dict, bytes, str, str]:
@@ -1034,106 +1073,86 @@ async def _httpx_fetch(
     decoded stream httpx hands us — can't exhaust memory on the single-process
     server. Exceeding the cap raises ``DownloadTooLargeError``.
     """
-    headers = {
-        "User-Agent": user_agent,
-        "Accept": (
-            "text/html,application/xhtml+xml,application/xml;q=0.9,"
-            "application/json;q=0.9,application/pdf;q=0.9,*/*;q=0.8"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    async with _limit("direct", cfg.max_concurrent_direct_fetches):
-        client = _fetch_client(verify_ssl)
-        current = url
-        for _ in range(MAX_REDIRECTS + 1):
-            async with client.stream("GET", current, headers=headers, timeout=timeout) as resp:
-                _assert_peer_allowed(current, resp)
-                location = resp.headers.get("location")
-                if resp.is_redirect and location:
-                    current = str(resp.url.join(location))
-                    await _assert_url_allowed(current)
-                    continue
-                chunks: list[bytes] = []
-                error_msg = (
-                    f"Response from {current!r} exceeds the "
-                    f"{max_bytes}-byte download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
-                )
-                async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
-                    chunks.append(chunk)
-                ctype = resp.headers.get("content-type", "")
-                return resp.status_code, dict(resp.headers), b"".join(chunks), ctype, current
-        raise RuntimeError(f"Exceeded {MAX_REDIRECTS} redirects fetching {url!r}")
+    async with _stream_with_redirects(url, timeout, user_agent, verify_ssl) as (resp, current):
+        chunks: list[bytes] = []
+        error_msg = (
+            f"Response from {current!r} exceeds the "
+            f"{max_bytes}-byte download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
+        )
+        async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
+            chunks.append(chunk)
+        ctype = resp.headers.get("content-type", "")
+        return resp.status_code, dict(resp.headers), b"".join(chunks), ctype, current
 
 
 async def _direct_resource_fetch(
-    url: str, timeout: float, user_agent: str, verify_ssl: bool, max_bytes: int = 0,
+    url: str,
+    timeout: float,
+    user_agent: str,
+    verify_ssl: bool,
+    max_bytes: int = 0,
     sniff_bytes: int = 16384,
+    *,
+    read_html: bool = False,
 ) -> tuple[int, dict, bytes, str, bool, str]:
-    """Probe a URL and download it only when it is not an HTML web page.
+    """Probe a URL and download non-HTML resources (or HTML too when ``read_html=True``).
 
     Returns ``(status, headers, body, content_type, is_html, final_url)``. For a
-    declared HTML response the stream is closed without consuming its body.
-    Missing or generic content types are read only through a small sniff window
-    before HTML is identified; JSON/XML and binary resources continue in the
-    same request. A document-looking URL is always downloaded directly even if a
-    server labels it HTML, so an error page at a .pdf URL can be rejected
-    without feeding it to a browser or Tika.
+    declared HTML response with ``read_html=False`` the stream is closed without
+    consuming its body. Missing or generic content types are read only through a
+    small sniff window before HTML is identified; JSON/XML and binary resources
+    continue in the same request. When ``read_html=True`` (e.g. FlareSolverr is
+    disabled), HTML bodies are also streamed in this same GET request so callers
+    never pay for a second round-trip. A document-looking URL is always
+    downloaded directly even if a server labels it HTML, so an error page at a
+    .pdf URL can be rejected without feeding it to a browser or Tika.
     """
-    headers = {
-        "User-Agent": user_agent,
-        "Accept": (
-            "text/html,application/xhtml+xml,application/xml;q=0.9,"
-            "application/json;q=0.9,application/pdf;q=0.9,*/*;q=0.8"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    async with _limit("direct", cfg.max_concurrent_direct_fetches):
-        client = _fetch_client(verify_ssl)
-        current = url
-        for _ in range(MAX_REDIRECTS + 1):
-            async with client.stream("GET", current, headers=headers, timeout=timeout) as resp:
-                _assert_peer_allowed(current, resp)
-                location = resp.headers.get("location")
-                if resp.is_redirect and location:
-                    current = str(resp.url.join(location))
-                    await _assert_url_allowed(current)
-                    continue
-                status = resp.status_code
-                response_headers = dict(resp.headers)
-                ctype = resp.headers.get("content-type", "")
-                base = ctype.split(";", 1)[0].strip().lower()
-                document_url = _is_tika_document("", current)
-                if not document_url and (base in {"text/html", "application/xhtml+xml"} or "html" in base):
-                    return status, response_headers, b"", ctype, True, current
+    async with _stream_with_redirects(url, timeout, user_agent, verify_ssl) as (resp, current):
+        status = resp.status_code
+        response_headers = dict(resp.headers)
+        ctype = resp.headers.get("content-type", "")
+        base = ctype.split(";", 1)[0].strip().lower()
+        document_url = _is_tika_document("", current)
+        declared_html = not document_url and (
+            base in {"text/html", "application/xhtml+xml"} or "html" in base
+        )
+        if declared_html and not read_html:
+            return status, response_headers, b"", ctype, True, current
 
-                chunks: list[bytes] = []
-                total = 0
-                undecided = not document_url and _generic_binary_ctype(ctype)
-                error_msg = (
-                    f"Response from {current!r} exceeds the {max_bytes}-byte "
-                    "download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
-                )
-                async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
-                    total += len(chunk)
-                    chunks.append(chunk)
-                    if undecided and total >= min(sniff_bytes, max_bytes or sniff_bytes):
-                        sample = b"".join(chunks)
-                        sniffed = _sniff_textlike_ctype(sample, ctype)
-                        if sniffed == "text/html":
-                            return status, response_headers, b"", sniffed, True, current
-                        # JSON/XML can now continue in this same response.
-                        if sniffed:
-                            ctype = sniffed
-                        undecided = False
-                body = b"".join(chunks)
-                if undecided:
-                    sniffed = _sniff_textlike_ctype(body, ctype)
-                    if sniffed == "text/html":
+        chunks: list[bytes] = []
+        total = 0
+        undecided = not document_url and not declared_html and _generic_binary_ctype(ctype)
+        is_html = declared_html
+        error_msg = (
+            f"Response from {current!r} exceeds the {max_bytes}-byte "
+            "download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
+        )
+        async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
+            total += len(chunk)
+            chunks.append(chunk)
+            if undecided and total >= min(sniff_bytes, max_bytes or sniff_bytes):
+                sample = b"".join(chunks)
+                sniffed = _sniff_textlike_ctype(sample, ctype)
+                if sniffed == "text/html":
+                    if not read_html:
                         return status, response_headers, b"", sniffed, True, current
-                    if sniffed:
-                        ctype = sniffed
-                return status, response_headers, body, ctype, False, current
-        raise RuntimeError(f"Exceeded {MAX_REDIRECTS} redirects fetching {url!r}")
+                    ctype = sniffed
+                    is_html = True
+                # JSON/XML can now continue in this same response.
+                elif sniffed:
+                    ctype = sniffed
+                undecided = False
+        body = b"".join(chunks)
+        if undecided:
+            sniffed = _sniff_textlike_ctype(body, ctype)
+            if sniffed == "text/html":
+                if not read_html:
+                    return status, response_headers, b"", sniffed, True, current
+                ctype = sniffed
+                is_html = True
+            elif sniffed:
+                ctype = sniffed
+        return status, response_headers, body, ctype, is_html, current
 
 
 def _resolved_http_url(candidate: Any, fallback: str) -> str:
@@ -1163,22 +1182,26 @@ async def _flaresolverr_fetch(
     async with _limit("flaresolverr", cfg.max_concurrent_flaresolverr):
         endpoint = flaresolverr_url.rstrip("/") + "/v1"
         payload = {"cmd": "request.get", "url": url, "maxTimeout": max_timeout_ms}
-        async with httpx.AsyncClient(timeout=http_timeout) as client:
-            async with client.stream(
-                "POST", endpoint, json=payload, headers={"Content-Type": "application/json"}
-            ) as resp:
-                resp.raise_for_status()
-                chunks: list[bytes] = []
-                # FlareSolverr wraps the rendered body in JSON, so permit modest
-                # protocol overhead beyond the configured body limit.
-                response_limit = max_bytes + 1048576 if max_bytes else 0
-                error_msg = (
-                    f"FlareSolverr response for {url!r} exceeds the configured "
-                    f"{max_bytes}-byte download cap."
-                )
-                async for chunk in _iter_bounded_bytes(resp, response_limit, error_msg):
-                    chunks.append(chunk)
-            data = json.loads(b"".join(chunks))
+        client = _backend_client()
+        async with client.stream(
+            "POST",
+            endpoint,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=http_timeout,
+        ) as resp:
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            # FlareSolverr wraps the rendered body in JSON, so permit modest
+            # protocol overhead beyond the configured body limit.
+            response_limit = max_bytes + 1048576 if max_bytes else 0
+            error_msg = (
+                f"FlareSolverr response for {url!r} exceeds the configured "
+                f"{max_bytes}-byte download cap."
+            )
+            async for chunk in _iter_bounded_bytes(resp, response_limit, error_msg):
+                chunks.append(chunk)
+        data = json.loads(b"".join(chunks))
     if not isinstance(data, dict):
         raise RuntimeError("FlareSolverr returned a JSON value that is not an object.")
     if data.get("status") != "ok":
@@ -1272,19 +1295,21 @@ async def _firecrawl_fetch(
     http_timeout = timeout_ms / 1000 + 10
 
     async with _limit("firecrawl", cfg.max_concurrent_firecrawl):
-        async with httpx.AsyncClient(timeout=http_timeout) as client:
-            async with client.stream("POST", api_url, json=payload, headers=headers) as resp:
-                chunks: list[bytes] = []
-                # Firecrawl wraps the rendered page in JSON. Match the modest
-                # protocol-overhead allowance used for FlareSolverr.
-                response_limit = max_bytes + 1048576 if max_bytes else 0
-                error_msg = (
-                    f"Firecrawl response for {url!r} exceeds the configured "
-                    f"{max_bytes}-byte download cap."
-                )
-                async for chunk in _iter_bounded_bytes(resp, response_limit, error_msg):
-                    chunks.append(chunk)
-                response_status = resp.status_code
+        client = _backend_client()
+        async with client.stream(
+            "POST", api_url, json=payload, headers=headers, timeout=http_timeout
+        ) as resp:
+            chunks: list[bytes] = []
+            # Firecrawl wraps the rendered page in JSON. Match the modest
+            # protocol-overhead allowance used for FlareSolverr.
+            response_limit = max_bytes + 1048576 if max_bytes else 0
+            error_msg = (
+                f"Firecrawl response for {url!r} exceeds the configured "
+                f"{max_bytes}-byte download cap."
+            )
+            async for chunk in _iter_bounded_bytes(resp, response_limit, error_msg):
+                chunks.append(chunk)
+            response_status = resp.status_code
 
     try:
         response_data = json.loads(b"".join(chunks))

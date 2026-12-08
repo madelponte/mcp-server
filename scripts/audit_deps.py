@@ -152,7 +152,22 @@ def newest_stable(releases: dict, declared: str) -> tuple[str, str]:
 
 
 def pypi_report(name: str, pinned: str) -> dict:
-    data = get_json(PYPI.format(name=name))
+    try:
+        data = get_json(PYPI.format(name=name))
+        if not isinstance(data, dict) or not isinstance(data.get("info"), dict):
+            raise ValueError("unexpected PyPI JSON payload")
+    except Exception as exc:  # noqa: BLE001 - one failed lookup must not abort the audit
+        return {
+            "name": name,
+            "pinned": pinned,
+            "latest_stable": "?",
+            "published": "",
+            "age_days": None,
+            "pinned_yanked": False,
+            "deprecated": [],
+            "repo": None,
+            "pypi_error": str(exc)[:160],
+        }
     info, releases = data["info"], data.get("releases", {})
     latest, published = newest_stable(releases, info.get("version", ""))
     pin_files = releases.get(pinned, [])
@@ -311,7 +326,7 @@ def main(argv: list[str]) -> int:
             pushed = dt.datetime.strptime(rep["pushed_at"][:10], "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
             if (dt.datetime.now(dt.timezone.utc) - pushed).days >= args.stale:
                 flags.append("REPO-IDLE")
-        if rep["pinned"] != rep["latest_stable"]:
+        if not rep.get("pypi_error") and rep["pinned"] != rep["latest_stable"]:
             flags.append("OUTDATED")
         rep["flags"] = flags
 
@@ -335,6 +350,8 @@ def main(argv: list[str]) -> int:
             )
             for vuln in rep.get("vulns") or []:
                 print(f"    ! {vuln}")
+            if rep.get("pypi_error"):
+                print(f"    ? PyPI lookup failed: {rep['pypi_error']}")
             if rep.get("error"):
                 print(f"    ? repo lookup failed: {rep['error']}")
             if rep.get("osv_error"):
@@ -353,7 +370,9 @@ def main(argv: list[str]) -> int:
     # `REPO-IDLE` (rank 5) is included under `--fail-on stale`, and OSV lookup
     # failures fail closed whenever vulnerability checking is gated.
     thresholds = {"none": -1, "outdated": 6, "stale": 5, "vulnerable": 0}
-    if args.fail_on != "none" and any(r.get("osv_error") for r in reports):
+    if args.fail_on != "none" and any(
+        r.get("osv_error") or r.get("pypi_error") for r in reports
+    ):
         return 1
     worst = min(
         (min((order.get(f, 9) for f in r["flags"]), default=99) for r in reports),

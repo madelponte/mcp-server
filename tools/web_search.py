@@ -25,6 +25,7 @@ from fastmcp.tools import ToolResult
 from pydantic import Field
 
 from config import web_search_settings as cfg, server_settings
+from .http_pool import AsyncClientPool
 from .output_schemas import SEARCH_WEB_OUTPUT_SCHEMA
 from .serialize import log_call, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
@@ -35,7 +36,8 @@ log = logging.getLogger(__name__)
 # reuse keep-alive connections without binding a client to the wrong loop in
 # tests or alternate server runners. The client class is part of the key so a
 # monkeypatched httpx.AsyncClient gets a fresh mock-backed client.
-_brave_clients: dict[tuple[int, bool, int], httpx.AsyncClient] = {}
+_brave_pool = AsyncClientPool("Brave Search", log=log)
+_brave_clients = _brave_pool.clients
 
 
 class _BraveRequestQueue:
@@ -84,23 +86,14 @@ _DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*to\s*(\d{4}-\d{2}-\d{2})$")
 
 
 def _brave_client(verify_ssl: bool) -> httpx.AsyncClient:
-    loop_id = id(asyncio.get_running_loop())
-    key = (loop_id, verify_ssl, id(httpx.AsyncClient))
-    client = _brave_clients.get(key)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient(verify=verify_ssl)
-        _brave_clients[key] = client
-    return client
+    return _brave_pool.get(
+        verify_ssl, lambda: httpx.AsyncClient(verify=verify_ssl)
+    )
 
 
 async def close_clients() -> None:
     """Close every pooled Brave client and drop the pool on shutdown."""
-    for client in list(_brave_clients.values()):
-        try:
-            await client.aclose()
-        except Exception:
-            log.exception("Failed to close a shared Brave Search client.")
-    _brave_clients.clear()
+    await _brave_pool.aclose()
 
 
 def _search_web_desc(prefix: str) -> str:

@@ -18,7 +18,6 @@ from tools.fetch_page import (
     _is_contentless,
 )
 from tools.reddit import (
-    _normalize_reddit_url,
     _reddit_oauth_url,
     _reddit_rss_url,
     _reddit_oembed_url,
@@ -289,24 +288,7 @@ def test_format_match_windows_multiple_labels():
     assert "one" in out and "two" in out
 
 
-# --------------------------- _normalize_reddit_url ---------------------------
-
-def test_normalize_reddit_url_appends_json():
-    out = _normalize_reddit_url("https://www.reddit.com/r/python/comments/abc/title")
-    assert out.endswith(".json")
-    assert "www.reddit.com" in out
-
-
-def test_normalize_reddit_url_subdomain():
-    out = _normalize_reddit_url("https://old.reddit.com/r/x/comments/abc/title/")
-    assert out.endswith(".json")
-
-
-def test_normalize_reddit_url_already_json():
-    url = "https://www.reddit.com/r/x/comments/abc/title.json"
-    assert _normalize_reddit_url(url).endswith(".json")
-    assert _normalize_reddit_url(url).count(".json") == 1
-
+# --------------------------- Reddit representation URLs ---------------------------
 
 def test_reddit_representation_urls():
     url = "https://www.reddit.com/r/python/comments/abc/title/?context=3"
@@ -323,16 +305,6 @@ def test_reddit_listing_representation_urls():
     assert _reddit_rss_url(url) == (
         "https://www.reddit.com/r/python/search.rss?q=asyncio&restrict_sr=1"
     )
-
-
-def test_normalize_reddit_url_non_reddit_unchanged():
-    url = "https://example.com/r/python/comments/abc"
-    assert _normalize_reddit_url(url) == url
-
-
-def test_normalize_reddit_url_lookalike_unchanged():
-    url = "https://notreddit.com/r/x/comments/abc"
-    assert _normalize_reddit_url(url) == url
 
 
 def test_reddit_oembed_url_uses_post_url_not_json_endpoint():

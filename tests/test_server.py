@@ -388,7 +388,7 @@ def _drive_lifespan(app, messages):
     return run(scenario())
 
 
-def test_lifespan_cleanup_runs_hooks_before_shutdown_reaches_inner_app():
+def test_lifespan_cleanup_runs_hooks_after_inner_app_shuts_down():
     from server import _LifespanCleanup
 
     order = []
@@ -410,7 +410,7 @@ def test_lifespan_cleanup_runs_hooks_before_shutdown_reaches_inner_app():
         _LifespanCleanup(Inner(), hooks=(hook,)),
         [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}],
     )
-    assert order == ["hook", "inner"]
+    assert order == ["inner", "hook"]
     assert [m["type"] for m in sent] == [
         "lifespan.startup.complete",
         "lifespan.shutdown.complete",
@@ -529,6 +529,8 @@ def test_http_auth_installs_every_named_client(monkeypatch):
         ("web_search", "_brave_clients"),
         ("geocoding", "_http_clients"),
         ("wolfram_alpha", "_http_clients"),
+        ("reddit", "_http_clients"),
+        ("page_quality", "_http_clients"),
     ],
 )
 def test_close_clients_closes_every_client_and_clears_pool(module_name, pool_attr):
@@ -559,3 +561,26 @@ def test_build_server_quiets_httpx_request_logging():
 
     server.build_server()
     assert logging.getLogger("httpx").level >= logging.WARNING
+
+
+def test_lifespan_cleanup_runs_hooks_even_if_inner_raises_during_shutdown():
+    """#45: Hooks still execute in finally if inner app fails after lifespan.shutdown."""
+    from server import _LifespanCleanup
+
+    ran = []
+
+    async def crashing_inner(scope, receive, send):
+        await receive()
+        await send({"type": "lifespan.startup.complete"})
+        await receive()
+        raise RuntimeError("inner shutdown failed")
+
+    async def hook():
+        ran.append(True)
+
+    with pytest.raises(RuntimeError, match="inner shutdown failed"):
+        _drive_lifespan(
+            _LifespanCleanup(crashing_inner, hooks=(hook,)),
+            [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}],
+        )
+    assert ran == [True]

@@ -200,22 +200,19 @@ async def fetch_transcript(
         try:
             client = _build_client(http_client=session)
 
-            # Try preferred languages first, then fall back to anything available.
+            # Fetch the available transcript list once, then pick a preferred
+            # language or fall back to any available track without a second list()
+            # network round-trip.
+            transcript_list = await anyio.to_thread.run_sync(
+                functools.partial(client.list, video_id)
+            )
             try:
-                fetched = await anyio.to_thread.run_sync(
-                    functools.partial(client.fetch, video_id, languages=lang_list)
-                )
+                transcript = transcript_list.find_transcript(lang_list)
             except NoTranscriptFound:
-                transcript_list = await anyio.to_thread.run_sync(
-                    functools.partial(client.list, video_id)
-                )
-                any_transcript = None
-                for t in transcript_list:
-                    any_transcript = t
-                    break
-                if any_transcript is None:
+                transcript = next(iter(transcript_list), None)
+                if transcript is None:
                     raise
-                fetched = await anyio.to_thread.run_sync(any_transcript.fetch)
+            fetched = await anyio.to_thread.run_sync(transcript.fetch)
         finally:
             session.close()
 

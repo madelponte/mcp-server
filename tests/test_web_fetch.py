@@ -1055,10 +1055,15 @@ def test_pooled_fetch_client_does_not_persist_cookies(patch_httpx):
         )
 
     patch_httpx(handler)
-    run(web_fetch._httpx_fetch("https://example.com/a", 5, "t", False))
-    run(web_fetch._httpx_fetch("https://example.com/b", 5, "t", False))
+
+    async def scenario():
+        await web_fetch._httpx_fetch("https://example.com/a", 5, "t", False)
+        await web_fetch._httpx_fetch("https://example.com/b", 5, "t", False)
+        return len(web_fetch._fetch_client(False).cookies)
+
+    cookie_count = run(scenario())
     assert seen_cookies == [None, None]
-    assert len(web_fetch._fetch_client(False).cookies) == 0
+    assert cookie_count == 0
 
 
 def test_assert_fetched_url_allowed_blocks_protocol_relative_private_host(monkeypatch):
@@ -1124,3 +1129,104 @@ def test_chromium_error_detector_ignores_troubleshooting_articles():
     # Huge documents are skipped without raising or matching.
     huge = '<div id="main-frame-error">ERR_HTTP2_PROTOCOL_ERROR</div>' + ("x" * 300000)
     assert _chromium_network_error_code(huge) is None
+
+
+def test_utf8_byte_size_exceeds_matches_exact_utf8_length():
+    """#43: Fast UTF-8 size check matches exact len(text.encode('utf-8')) > limit."""
+    samples = [
+        ("", 0),
+        ("a", 0),
+        ("a" * 100, 100),
+        ("a" * 101, 100),
+        ("€" * 33, 99),
+        ("€" * 34, 99),
+        ("😀" * 25, 100),
+        ("😀" * 26, 100),
+        ("a" * 50 + "€" * 17, 100),
+        ("a" * 50 + "€" * 17, 101),
+    ]
+    for text, limit in samples:
+        expected = len(text.encode("utf-8")) > limit
+        assert web_fetch._utf8_byte_size_exceeds(text, limit) is expected
+
+
+def test_direct_resource_fetch_read_html_streams_body_in_one_get(patch_httpx):
+    """#44: read_html=True reads HTML in a single GET rather than bailing with b''."""
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            content=b"<html><body><main><p>Single GET HTML.</p></main></body></html>",
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    patch_httpx(handler)
+    status, _headers, body, ctype, is_html, final_url = run(
+        web_fetch._direct_resource_fetch(
+            "https://example.com/page", 5, "ua", False, read_html=True
+        )
+    )
+    assert calls == 1
+    assert status == 200
+    assert is_html is True
+    assert "text/html" in ctype
+    assert b"Single GET HTML." in body
+    assert final_url == "https://example.com/page"
+
+
+def test_flaresolverr_and_firecrawl_reuse_pooled_backend_client(monkeypatch, patch_httpx):
+    """#45: FlareSolverr and Firecrawl share the pooled backend AsyncClient on a loop."""
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "flaresolverr":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "solution": {
+                        "url": "https://example.com/a",
+                        "status": 200,
+                        "headers": {},
+                        "response": "<html><body><p>ok</p></body></html>",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "html": "<html><body><p>ok</p></body></html>",
+                    "metadata": {"statusCode": 200, "url": "https://example.com/b"},
+                },
+            },
+        )
+
+    patch_httpx(handler)
+
+    async def scenario():
+        await web_fetch._flaresolverr_fetch(
+            "https://example.com/a", "http://flaresolverr:8191", 5000, 10
+        )
+        c1 = web_fetch._backend_client()
+        await web_fetch._firecrawl_fetch(
+            "https://example.com/b",
+            api_url="https://api.firecrawl.dev/v2/scrape",
+            api_key="fc-test",
+            timeout_seconds=10,
+        )
+        c2 = web_fetch._backend_client()
+        return c1 is c2, len(web_fetch._fetch_clients)
+
+    same_client, pool_size = run(scenario())
+    assert same_client is True
+    assert pool_size == 1

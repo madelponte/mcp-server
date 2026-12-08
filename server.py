@@ -33,6 +33,8 @@ from tools import (
     geocoding,
     email,
     web_fetch,
+    reddit,
+    page_quality,
 )
 
 log = logging.getLogger(__name__)
@@ -120,12 +122,12 @@ def build_server() -> FastMCP:
 class _LifespanCleanup:
     """Pure ASGI wrapper that runs async cleanup hooks on lifespan shutdown.
 
-    The tool modules pool their httpx clients at module scope for keep-alive;
+    The tool modules pool their HTTP clients at module scope for keep-alive;
     without an explicit close those connections are only released when the
-    process exits. This wrapper intercepts the lifespan *shutdown* message,
-    runs each cleanup hook, then forwards the message to the inner app. It
-    wraps ``receive`` rather than driving the protocol itself, so the inner
-    app keeps full control of the lifespan exchange. Non-lifespan scopes
+    process exits. This wrapper forwards ``lifespan.shutdown`` to the inner app
+    first so in-flight work and inner shutdown finish cleanly, then runs each
+    cleanup hook before forwarding ``lifespan.shutdown.complete`` (or in
+    ``finally`` if the inner app exits without sending it). Non-lifespan scopes
     (every actual request) pass straight through untouched.
     """
 
@@ -142,19 +144,42 @@ class _LifespanCleanup:
             await self.app(scope, receive, send)
             return
 
+        saw_shutdown = False
+        cleaned = False
+
+        async def _run_hooks() -> None:
+            nonlocal cleaned
+            if cleaned:
+                return
+            cleaned = True
+            for hook in self.hooks:
+                try:
+                    await hook()
+                except Exception:
+                    log.exception(
+                        "Lifespan cleanup hook %s failed", hook.__name__
+                    )
+
         async def receiving():
+            nonlocal saw_shutdown
             message = await receive()
             if message["type"] == "lifespan.shutdown":
-                for hook in self.hooks:
-                    try:
-                        await hook()
-                    except Exception:
-                        log.exception(
-                            "Lifespan cleanup hook %s failed", hook.__name__
-                        )
+                saw_shutdown = True
             return message
 
-        await self.app(scope, receiving, send)
+        async def sending(message):
+            if message["type"] in (
+                "lifespan.shutdown.complete",
+                "lifespan.shutdown.failed",
+            ):
+                await _run_hooks()
+            await send(message)
+
+        try:
+            await self.app(scope, receiving, sending)
+        finally:
+            if saw_shutdown:
+                await _run_hooks()
 
 
 def configure_http_auth(app: ASGIApp) -> ASGIApp:
@@ -216,6 +241,9 @@ def run_http(mcp: FastMCP, transport: str) -> None:
             web_search.close_clients,
             geocoding.close_clients,
             wolfram_alpha.close_clients,
+            reddit.close_clients,
+            page_quality.close_clients,
+            stock_data.close_clients,
         ),
     )
 

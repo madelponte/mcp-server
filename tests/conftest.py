@@ -92,6 +92,8 @@ def _reset_shared_clients():
     from tools import web_search
     from tools import geocoding
     from tools import wolfram_alpha
+    from tools import reddit
+    from tools import page_quality
 
     web_fetch._fetch_clients.clear()
     web_fetch._capacity_limiters.clear()
@@ -100,6 +102,8 @@ def _reset_shared_clients():
     web_search._brave_clients.clear()
     geocoding._http_clients.clear()
     wolfram_alpha._http_clients.clear()
+    reddit._http_clients.clear()
+    page_quality._http_clients.clear()
     yield
     web_fetch._fetch_clients.clear()
     web_fetch._capacity_limiters.clear()
@@ -108,6 +112,8 @@ def _reset_shared_clients():
     web_search._brave_clients.clear()
     geocoding._http_clients.clear()
     wolfram_alpha._http_clients.clear()
+    reddit._http_clients.clear()
+    page_quality._http_clients.clear()
 
 
 @pytest.fixture

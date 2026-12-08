@@ -177,3 +177,47 @@ def test_markdown_document_assessment_detects_structure_and_soft_404():
     )
     assert soft404.verdict is pq.PageVerdict.UNUSABLE
     assert soft404.reason == "soft_404_after_http_403"
+
+
+def test_assess_page_parses_html_once_when_invoking_classifier(monkeypatch, patch_httpx):
+    """#44/#45: Uncertain HTML is parsed once and classifier reuses pooled AsyncClient."""
+    import tools.page_quality as pq
+    from bs4 import BeautifulSoup as RealSoup
+
+    parse_count = 0
+
+    def counting_soup(*args, **kwargs):
+        nonlocal parse_count
+        parse_count += 1
+        return RealSoup(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "BeautifulSoup", counting_soup)
+    monkeypatch.setattr(pq.cfg, "classifier_api_url", "https://llm.example/v1")
+    monkeypatch.setattr(pq.cfg, "classifier_model", "tiny-judge")
+    patch_httpx(
+        lambda req: httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"verdict":"real","confidence":0.95,"reason":"ok"}'
+                        }
+                    }
+                ]
+            },
+        )
+    )
+
+    async def scenario():
+        res1 = await pq.assess_page("https://example.com/a", 200, "<html><body><p>Brief note here</p></body></html>")
+        c1 = pq._http_client()
+        res2 = await pq.assess_page("https://example.com/b", 200, "<html><body><p>Another note</p></body></html>")
+        c2 = pq._http_client()
+        return res1, res2, c1 is c2
+
+    res1, res2, same_client = run(scenario())
+    assert res1.verdict is pq.PageVerdict.ACCEPT
+    assert res2.verdict is pq.PageVerdict.ACCEPT
+    assert parse_count == 2  # one parse per page, NOT two
+    assert same_client is True

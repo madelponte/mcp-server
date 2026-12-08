@@ -700,6 +700,9 @@ class StockSettings(BaseSection):
 
     request_timeout: int = Field(15, gt=0, description="HTTP request timeout in seconds.")
     cache_ttl_seconds: int = Field(60, ge=0, description="Cache responses this long (0 disables).")
+    cache_max_entries: int = Field(
+        512, ge=0, description="Maximum cached stock responses (0 = unbounded)."
+    )
 
     max_symbols: int = Field(
         2, ge=1,

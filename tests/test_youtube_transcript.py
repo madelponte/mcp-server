@@ -130,7 +130,7 @@ def test_fetch_transcript_closes_session_and_redacts_proxy_password(monkeypatch)
             super().close()
 
     class FailingClient:
-        def fetch(self, video_id, languages=None):
+        def list(self, video_id):
             raise RuntimeError("ProxyError: auth failed for user:p@ssword at proxy.internal:8080")
 
     async def inline_run_sync(func, *args, **kwargs):
@@ -158,3 +158,50 @@ def test_youtube_url_case_insensitive_scheme_and_path_boundary():
     assert is_youtube_video_url(f"https://www.youtube.com/shorts/{VIDEO_ID}EXTRA") is False
     with pytest.raises(ValueError):
         _extract_video_id(f"https://www.youtube.com/embed/{VIDEO_ID}123")
+
+
+def test_fetch_transcript_fallback_language_calls_list_only_once(monkeypatch):
+    """#44: Falling back to a non-preferred caption language must only call client.list() once."""
+    from types import SimpleNamespace
+    from youtube_transcript_api import NoTranscriptFound
+    import tools.youtube_transcript as yt
+    from conftest import run
+
+    list_calls = 0
+
+    class FakeTranscript:
+        language = "French"
+        language_code = "fr"
+        is_generated = False
+
+        def fetch(self):
+            class Fetched(list):
+                language = "French"
+                language_code = "fr"
+                is_generated = False
+
+            return Fetched([SimpleNamespace(text="Bonjour le monde", start=1.0)])
+
+    class FakeTranscriptList:
+        def find_transcript(self, languages):
+            raise NoTranscriptFound(VIDEO_ID, languages, {})
+
+        def __iter__(self):
+            return iter([FakeTranscript()])
+
+    class FakeClient:
+        def list(self, video_id):
+            nonlocal list_calls
+            list_calls += 1
+            return FakeTranscriptList()
+
+    async def inline_run_sync(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(yt, "_build_client", lambda http_client=None: FakeClient())
+    monkeypatch.setattr(yt.anyio.to_thread, "run_sync", inline_run_sync)
+    monkeypatch.setattr(yt, "_transcript_cache", yt.TTLCache(0, 8))
+
+    out = run(yt.fetch_transcript(f"https://www.youtube.com/watch?v={VIDEO_ID}", languages="en"))
+    assert list_calls == 1
+    assert "Bonjour le monde" in out

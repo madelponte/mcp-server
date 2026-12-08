@@ -17,6 +17,8 @@ WebUI tool; per-user valves and status emitters were removed.
 """
 
 import asyncio
+import copy
+import functools
 import json
 import logging
 import math
@@ -332,23 +334,45 @@ def _filter_financials(result: dict | None, metrics: list[str]) -> dict | None:
 
 # -------------------------- Cache + HTTP --------------------------
 
-# Unbounded (max_entries=0) to preserve the original behavior; quote/profile
-# responses are small and the TTL is short.
-_cache = TTLCache(cfg.cache_ttl_seconds)
+_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 
 # requests.Session mutates cookie and connection state and is not thread-safe.
 # Keep one session per AnyIO worker thread: calls within a section still reuse
 # connections, while concurrently fetched sections never race on one Session.
+# Every created session is tracked in `_sessions` so `close_clients()` can close
+# them cleanly on graceful server shutdown.
 _http_state = threading.local()
+_sessions_lock = threading.Lock()
+_sessions: list[requests.Session] = []
+_session_gen = 0
 
 
 def _session_for_thread() -> requests.Session:
     session = getattr(_http_state, "session", None)
-    if session is None:
+    gen = getattr(_http_state, "gen", None)
+    if session is None or gen != _session_gen:
         session = requests.Session()
         session.headers.update({"User-Agent": "MCP-StockDataTool/1.0"})
+        with _sessions_lock:
+            current_gen = _session_gen
+            _sessions.append(session)
         _http_state.session = session
+        _http_state.gen = current_gen
     return session
+
+
+async def close_clients() -> None:
+    """Close every tracked per-thread ``requests.Session`` and reset the pool."""
+    global _session_gen
+    with _sessions_lock:
+        _session_gen += 1
+        to_close = list(_sessions)
+        _sessions.clear()
+    for session in to_close:
+        try:
+            session.close()
+        except Exception:
+            log.exception("Failed to close a shared stock_data HTTP session.")
 
 
 def _http_get_json(url: str, params: dict | None = None) -> Any:
@@ -715,11 +739,32 @@ def _finnhub_search(query: str, limit: int) -> list[dict]:
 #                       PROVIDER: YFINANCE
 # ===================================================================
 
+def _cache_yfinance(name: str):
+    """Cache non-empty yfinance results in the shared TTLCache."""
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            cache_key = (
+                f"YF::{name}::"
+                f"{json.dumps([args, sorted(kwargs.items())], default=str)}"
+            )
+            cached = _cache.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+            result = fn(*args, **kwargs)
+            if result:
+                _cache.set(cache_key, copy.deepcopy(result))
+            return result
+        return wrapper
+    return decorator
+
+
 def _yfinance_ticker(symbol: str):
     import yfinance as yf
     return yf.Ticker(symbol)
 
 
+@_cache_yfinance("quote")
 def _yfinance_quote(symbol: str) -> dict | None:
     ticker = _yfinance_ticker(symbol)
     try:
@@ -782,6 +827,7 @@ def _yfinance_quote(symbol: str) -> dict | None:
     }
 
 
+@_cache_yfinance("profile")
 def _yfinance_profile(symbol: str) -> dict | None:
     ticker = _yfinance_ticker(symbol)
     try:
@@ -847,6 +893,7 @@ def _yfinance_profile(symbol: str) -> dict | None:
     }
 
 
+@_cache_yfinance("financials")
 def _yfinance_financials(symbol: str, statement: str, period: str, limit: int) -> dict | None:
     ticker = _yfinance_ticker(symbol)
     try:
@@ -892,6 +939,7 @@ def _yfinance_financials(symbol: str, statement: str, period: str, limit: int) -
     }
 
 
+@_cache_yfinance("earnings")
 def _yfinance_earnings(symbol: str, limit: int) -> dict | None:
     ticker = _yfinance_ticker(symbol)
     rows = []
@@ -932,6 +980,7 @@ def _yfinance_earnings(symbol: str, limit: int) -> dict | None:
     return {"provider": "yfinance", "symbol": symbol, "earnings": rows}
 
 
+@_cache_yfinance("news")
 def _yfinance_news(symbol: str, limit: int, days: int | None = None) -> dict | None:
     # `days` is accepted for a uniform section signature with _finnhub_news but
     # unused: yfinance's news endpoint returns only a recent window with no
@@ -969,6 +1018,7 @@ def _yfinance_news(symbol: str, limit: int, days: int | None = None) -> dict | N
     return {"provider": "yfinance", "symbol": symbol, "count": len(articles), "articles": articles}
 
 
+@_cache_yfinance("insiders")
 def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
     ticker = _yfinance_ticker(symbol)
     try:
@@ -1049,6 +1099,7 @@ def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
 _HISTORY_INTERVAL_DAYS = {"1d": 1.5, "1wk": 7, "1mo": 31}
 
 
+@_cache_yfinance("history")
 def _yfinance_history(symbol: str, bars: int, interval: str = "1d") -> dict | None:
     """OHLC price history at a daily/weekly/monthly interval (the lone
     non-point-in-time section).
@@ -1107,6 +1158,7 @@ def _yfinance_peers(symbol: str, limit: int) -> None:
     return None
 
 
+@_cache_yfinance("dividends")
 def _yfinance_dividends(symbol: str, max_events: int) -> dict | None:
     """Dividend payment history and stock splits (yfinance, keyless).
 
@@ -1166,6 +1218,7 @@ def _yfinance_dividends(symbol: str, max_events: int) -> dict | None:
     }
 
 
+@_cache_yfinance("ownership")
 def _yfinance_ownership(symbol: str, max_holders: int) -> dict | None:
     """Ownership structure: insider/institutional ownership percentages and the
     top institutional holders (yfinance, keyless).
@@ -1215,6 +1268,7 @@ def _yfinance_ownership(symbol: str, max_holders: int) -> dict | None:
     }
 
 
+@_cache_yfinance("search")
 def _yfinance_search(query: str, limit: int) -> list[dict]:
     """Look up tickers by company name via Yahoo's keyless search endpoint.
 
@@ -1408,6 +1462,16 @@ def _is_special_symbol(s: str) -> bool:
     return bool(s) and " " not in s and any(c in s for c in "-=^.")
 
 
+def _is_obvious_ticker(s: str) -> bool:
+    """True for canonical all-uppercase 1-5 letter ASCII tickers (AAPL, MSFT, F).
+
+    Skipping symbol search for these avoids a wasted search round-trip on the
+    common case; `_fetch_company` still falls back to symbol search if every
+    requested section fails (e.g. an all-caps company name like 'APPLE').
+    """
+    return bool(s) and s.isascii() and s.isalpha() and s.isupper() and 1 <= len(s) <= 5
+
+
 def _is_plain_ticker(s: str) -> bool:
     """True for a short alphanumeric token (AAPL, MSFT). Used only as a graceful
     fallback: when a name search returns nothing or its providers all fail, an
@@ -1441,15 +1505,19 @@ def _search_symbols(query: str, limit: int) -> tuple[list[dict], list[str], str 
     return results, errors, provider
 
 
-def _resolve_symbol(raw: str) -> tuple[str, dict | None]:
+def _resolve_symbol(
+    raw: str, *, allow_direct_ticker: bool = True
+) -> tuple[str, dict | None]:
     """Resolve a ticker-or-company-name into a concrete ticker symbol.
 
-    Concrete non-equity forms (BTC-USD, ^GSPC, …) pass straight through. Anything
-    else is run through symbol search; an exact ticker match (the input was
-    already a symbol like "AAPL") short-circuits, otherwise the best-matching hit
-    is used. Returns ``(symbol, match)`` where ``match`` is ``None`` for a
-    pass-through / exact ticker, or a dict describing the resolved hit (and up to
-    four alternatives) so the response can tell the model what a name resolved to.
+    Concrete non-equity forms (BTC-USD, ^GSPC, …) and canonical all-uppercase
+    1-5 letter tickers (AAPL, MSFT, …) pass straight through without a symbol
+    search round-trip (pass ``allow_direct_ticker=False`` to force a search).
+    Anything else is run through symbol search; an exact ticker match
+    short-circuits, otherwise the best-matching hit is used. Returns
+    ``(symbol, match)`` where ``match`` is ``None`` for a pass-through / exact
+    ticker, or a dict describing the resolved hit (and up to four alternatives)
+    so the response can tell the model what a name resolved to.
 
     Raises ``ToolError`` only when a name search finds nothing (and the input
     isn't itself ticker-shaped) or every search provider hard-fails.
@@ -1459,6 +1527,8 @@ def _resolve_symbol(raw: str) -> tuple[str, dict | None]:
         raise ToolError("A ticker symbol or company name is required.")
     if _is_special_symbol(cleaned):
         return cleaned.upper(), None
+    if allow_direct_ticker and _is_obvious_ticker(cleaned):
+        return cleaned, None
 
     results, errors, provider = _search_symbols(cleaned, _SEARCH_LIMIT)
 
@@ -1733,12 +1803,30 @@ async def _fetch_company(
     path so one bad ticker doesn't sink a comparison. The amount knobs are passed
     through raw; `_gather_sections` clamps each to its configured cap.
     """
+    cleaned = (raw_query or "").strip()
+    direct_ticker = _is_obvious_ticker(cleaned)
     symbol, match = await anyio.to_thread.run_sync(_resolve_symbol, raw_query)
     data, errors = await _gather_sections(
         symbol, sections, statement, period,
         periods, news_items, insider_weeks, history_bars,
         news_days, history_interval, financial_metrics or [],
     )
+    if not data and direct_ticker and match is None:
+        # An all-uppercase word like "APPLE" might be a company name rather than
+        # a ticker; retry with symbol search before failing.
+        try:
+            resolved_sym, resolved_match = await anyio.to_thread.run_sync(
+                functools.partial(_resolve_symbol, raw_query, allow_direct_ticker=False)
+            )
+        except ToolError:
+            resolved_sym, resolved_match = symbol, None
+        if resolved_sym != symbol:
+            symbol, match = resolved_sym, resolved_match
+            data, errors = await _gather_sections(
+                symbol, sections, statement, period,
+                periods, news_items, insider_weeks, history_bars,
+                news_days, history_interval, financial_metrics or [],
+            )
     if not data:
         # Every requested section failed — surface as a ToolError so the failure
         # can't be mistaken for data (see the README error convention).
