@@ -20,6 +20,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from config import web_search_settings as cfg
+from .serialize import redact_secrets, url_credential_secrets
 
 log = logging.getLogger(__name__)
 
@@ -264,7 +265,10 @@ async def classify_ambiguous_page(
             source="llm",
         )
     except Exception as exc:
-        log.warning("Optional page classifier failed for %s: %s", url, exc)
+        detail = redact_secrets(
+            exc, cfg.classifier_api_key, *url_credential_secrets(cfg.classifier_api_url)
+        )
+        log.warning("Optional page classifier failed for %s: %s", url, detail)
         return assessment
 
 

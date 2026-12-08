@@ -642,3 +642,98 @@ def test_host_failure_table_is_bounded(monkeypatch):
     assert len(page_acquire._host_failures) <= 10
     page_acquire._host_failures.clear()
     page_acquire._open_circuits.clear()
+
+
+def test_waiter_tracking_isolated_across_sequential_tasks(monkeypatch):
+    """Exiting waiters from task1 must not keep task2 alive after task2's waiter cancels."""
+    import asyncio
+    from tools import page_acquire
+
+    call = 0
+    task2_cancelled = False
+    task1_release = asyncio.Event()
+
+    async def fake_acquire(url):
+        nonlocal call, task2_cancelled
+        call += 1
+        if call == 1:
+            await task1_release.wait()
+            return _artifact("<main><p>first</p></main>")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            task2_cancelled = True
+            raise
+
+    monkeypatch.setattr(page_acquire, "_acquire_page", fake_acquire)
+
+    async def scenario():
+        url = "https://e.test/reused"
+        w1 = asyncio.create_task(page_acquire.acquire_page(url))
+        w2 = asyncio.create_task(page_acquire.acquire_page(url))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task1 = page_acquire._acquire_inflight[url]
+        assert page_acquire._acquire_waiters[task1] == 2
+
+        # Finish task1; its done callback pops _acquire_inflight before w1/w2
+        # resume and run their finally blocks.
+        task1_release.set()
+        await asyncio.sleep(0)
+
+        w3 = asyncio.create_task(page_acquire.acquire_page(url))
+        await asyncio.sleep(0)
+        w3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w3
+        await asyncio.sleep(0.01)
+        assert await w1
+        assert await w2
+        assert task2_cancelled is True
+        assert url not in page_acquire._acquire_inflight
+        assert page_acquire._acquire_waiters == {}
+
+    asyncio.run(scenario())
+
+
+def test_acquire_page_does_not_reuse_already_done_task(monkeypatch):
+    import asyncio
+    from tools import page_acquire
+
+    async def fresh(url):
+        return _artifact("<main><p>fresh</p></main>")
+
+    monkeypatch.setattr(page_acquire, "_acquire_page", fresh)
+
+    async def scenario():
+        url = "https://e.test/stale"
+        stale = asyncio.create_task(asyncio.sleep(0))
+        await stale
+        page_acquire._acquire_inflight[url] = stale
+        out = await page_acquire.acquire_page(url)
+        assert out["text"] == "<main><p>fresh</p></main>"
+
+    asyncio.run(scenario())
+
+
+def test_reddit_oembed_is_direct_only_and_never_uses_flaresolverr(monkeypatch):
+    url = "https://www.reddit.com/oembed?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fpython%2Fcomments%2Fabc%2Ft%2F"
+    assert pa._known_direct_url(url) is True
+
+    async def direct_timeout(*args, **kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct_timeout)
+    monkeypatch.setattr(
+        pa, "_render_with_flaresolverr", lambda u: pytest.fail("FlareSolverr used for oEmbed")
+    )
+    with pytest.raises(pa.PageAcquisitionError, match="TimeoutError"):
+        run(pa.acquire_page(url))
+
+    async def direct_html_403(*args, **kwargs):
+        return 403, {}, b"", "text/html", True
+
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct_html_403)
+    with pytest.raises(pa.UnexpectedResourceHTMLError) as exc:
+        run(pa.acquire_page(url))
+    assert exc.value.status == 403

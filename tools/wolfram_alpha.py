@@ -269,7 +269,7 @@ def register(mcp: FastMCP) -> None:
                 f"Wolfram Alpha request timed out after {cfg.http_timeout_seconds}s."
             )
         except httpx.HTTPError as exc:
-            detail = redact_secrets(exc, cfg.app_id)
+            detail = redact_secrets(exc, app_id, cfg.app_id)
             raise ToolError(f"Network error contacting Wolfram Alpha: {detail}")
 
         status = response.status_code

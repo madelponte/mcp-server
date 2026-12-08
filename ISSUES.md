@@ -39,32 +39,32 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
   - **Issue:** `re.escape(...)` emits single backslashes (`\.\*`), which the Overpass QL double-quoted string parser unescapes before passing the pattern to POSIX ERE — passing raw `.*` through. Newlines (`\n`/`\r`) also aren't stripped, causing Overpass HTTP 400 syntax errors.
   - **Fix:** Strip control characters, escape only POSIX ERE metacharacters, and double-escape backslashes (`\\`) for the Overpass QL string layer.
 
-- [ ] **8. Race condition in `acquire_page` inflight waiter tracking can orphan tasks and leak concurrency slots**
+- [x] **8. Race condition in `acquire_page` inflight waiter tracking can orphan tasks and leak concurrency slots**
   - **Location:** `tools/page_acquire.py` (`acquire_page`)
   - **Issue:** `_acquire_waiters` is keyed by `url` rather than by task, while `completed()` pops `_acquire_inflight[url]` before old waiters resume and run `finally:`. A new caller creating `task2` shares `_acquire_waiters[url]` with exiting waiters of `task1`; if the new caller cancels first, it sees `waiters > 1` and fails to cancel/evict `task2`, leaving an orphaned render holding a FlareSolverr/Firecrawl slot. Line 549 also checks `if task is None:` without `or task.done()`.
   - **Fix:** Track waiter counts per task in an `_Inflight(task, waiters)` object stored in `_acquire_inflight[url]` and check `entry is None or entry.task.done()`.
 
-- [ ] **9. Single 404/400 HTML Reddit URL poisons the global 6-hour RSS retirement latch**
+- [x] **9. Single 404/400 HTML Reddit URL poisons the global 6-hour RSS retirement latch**
   - **Location:** `tools/reddit.py` (`_rss_response_means_retired`, `_fetch_reddit_rss`, `_acquire_reddit_unqueued`)
   - **Issue:** An invalid Reddit path returning HTTP 404 or 400 HTML produces `text=""` from `_acquire_page` / `UnexpectedResourceHTMLError`. `_rss_response_means_retired` only exempts `429` and `>= 500`, sees `"<feed" not in ""`, and trips `_mark_reddit_rss_retired()`, disabling Reddit RSS process-wide for 6 hours for all subsequent valid URLs.
   - **Fix:** Do not latch global retirement on per-URL `400`/`404` responses (require HTTP `410` or repeated failures across distinct valid URLs).
 
-- [ ] **10. YouTube transcript fetches have no HTTP timeout (can permanently hang worker threads) and leak `requests.Session`s**
+- [x] **10. YouTube transcript fetches have no HTTP timeout (can permanently hang worker threads) and leak `requests.Session`s**
   - **Location:** `tools/youtube_transcript.py` (`_build_client`, `fetch_transcript`)
   - **Issue:** `YouTubeTranscriptApi()` creates a fresh `requests.Session` per call and makes `.get()`/`.post()` calls with no `timeout`. A stalled TCP connection hangs an AnyIO worker thread indefinitely, and sessions are never closed.
   - **Fix:** Pass a `requests.Session` wrapper that enforces a default timeout via `http_client=` and close it in a `finally:` block.
 
-- [ ] **11. Reddit OAuth & Arctic Shift: 3xx redirects break, token refresh has no lock / never invalidates on 401 / can cache `"None"`**
+- [x] **11. Reddit OAuth & Arctic Shift: 3xx redirects break, token refresh has no lock / never invalidates on 401 / can cache `"None"`**
   - **Location:** `tools/reddit.py` (`_reddit_token`, `_fetch_reddit_oauth`, `_reddit_archive_get_once`)
   - **Issue:** `_fetch_reddit_oauth` and `_reddit_archive_get_once` use `httpx.AsyncClient` with `follow_redirects=False` and only check `status >= 400`, so `301`/`302` shortlinks (`/comments/<id>`, `/u/<name>`) crash in `json.loads`. `_reddit_token()` lacks an async lock, never clears `_reddit_access_token` on HTTP `401`, and `str(data["access_token"]).strip()` coerces JSON `null` to `"None"` and caches it.
   - **Fix:** Handle redirects safely, add an async lock around token refresh, clear cached token on 401, and require `isinstance(data.get("access_token"), str)`.
 
-- [ ] **12. `_fetch_reddit_oembed` escalates `/oembed` to FlareSolverr on 5s probe timeout or HTML 403/429**
+- [x] **12. `_fetch_reddit_oembed` escalates `/oembed` to FlareSolverr on 5s probe timeout or HTML 403/429**
   - **Location:** `tools/reddit.py` (`_fetch_reddit_oembed`), `tools/page_acquire.py` (`_known_direct_url`)
   - **Issue:** `/oembed` is not in `_known_direct_url`, so `_acquire_page` gives it `direct_probe_timeout_seconds` (5s) and escalates timeouts/HTML errors to FlareSolverr — wasting 20–60s, poisoning `reddit.com`'s circuit breaker, and failing `json.loads` on Chromium's `<html><pre>` wrapper.
   - **Fix:** Fetch `/oembed` directly without HTML/browser escalation.
 
-- [ ] **13. Incomplete secret redaction across Wolfram Alpha, YouTube proxy, Tika, and classifier logs**
+- [x] **13. Incomplete secret redaction across Wolfram Alpha, YouTube proxy, Tika, and classifier logs**
   - **Location:** `tools/wolfram_alpha.py` (`query_wolfram_alpha`), `tools/youtube_transcript.py` (`fetch_transcript`), `tools/fetch_page.py` (`_fetch_one`), `tools/web_fetch.py` (`_redact_backend_secrets`), `tools/page_quality.py` (`classify_ambiguous_page`)
   - **Issue:**
     - `wolfram_alpha.py:272` passes unstripped `cfg.app_id` instead of stripped `app_id` to `redact_secrets` on `httpx.HTTPError`, leaking the AppID when configured with surrounding whitespace.
@@ -73,7 +73,7 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
     - `page_quality.py:267` logs raw `exc` without `_redact_backend_secrets`.
   - **Fix:** Normalize secret extraction in `_redact_backend_secrets` across all backend URLs (with `try/except ValueError`), use it in Tika/classifier error paths, pass stripped `app_id` in Wolfram, and extract proxy `userinfo`/password in YouTube.
 
-- [ ] **14. `audit_deps.py` GitHub REST fallback overwrites `rep["name"]`, corrupting OSV CVE lookups**
+- [x] **14. `audit_deps.py` GitHub REST fallback overwrites `rep["name"]`, corrupting OSV CVE lookups**
   - **Location:** `scripts/audit_deps.py` (`repo_health`, `main`)
   - **Issue:** When `gh` is unavailable or fails, `repo_health` returns the raw GitHub repo JSON and `rep.update(health)` overwrites `rep["name"]` (PyPI name) with GitHub's repo name (e.g., `certifi` → `python-certifi`, `fastmcp-slim` → `fastmcp`) *before* `osv_report`, silently missing CVEs, breaking `stars` (`stargazers_count` vs `stars`), and polluting `--json`.
   - **Fix:** Project the REST response in `repo_health` to `{archived, pushed_at, stars, issues, full_name}` matching the `gh --jq` output.

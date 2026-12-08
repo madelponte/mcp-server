@@ -410,6 +410,10 @@ def test_reddit_rss_retired_latch_opens_and_expires(monkeypatch):
 @pytest.mark.parametrize("fetched, retired", [
     ({"status": 429, "text": ""}, False),
     ({"status": 503, "text": "<html>down</html>"}, False),
+    # Per-URL 400/404 HTML errors must not poison the global 6-hour RSS latch.
+    ({"status": 404, "text": ""}, False),
+    ({"status": 404, "text": "<html>Not Found</html>"}, False),
+    ({"status": 400, "text": ""}, False),
     # Reddit answers unknown subreddits/posts and search feeds with Atom errors.
     ({"status": 404, "text": "<?xml version='1.0'?><feed xmlns='x'></feed>"}, False),
     ({"status": 403, "text": "<?xml version='1.0'?><feed xmlns='x'></feed>"}, False),

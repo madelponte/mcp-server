@@ -964,8 +964,7 @@ async def _fetch_one(
                     max_output_bytes=cfg.max_download_bytes,
                 )
             except Exception as exc:
-                tika_password = urlparse(cfg.tika_url).password or ""
-                detail = redact_secrets(exc, tika_password)
+                detail = _redact_backend_secrets(exc)
                 raise ToolError(f"Document extraction failed for {fetch_url}: {detail}")
         doc_payload = {
             "url": fetch_url,

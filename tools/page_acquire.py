@@ -59,7 +59,7 @@ _AUTHORITATIVE_HTML_ERROR_STATUSES = frozenset({404, 410, 451})
 _host_failures: dict[str, dict[str, float]] = defaultdict(dict)
 _open_circuits: dict[str, float] = {}
 _acquire_inflight: dict[str, asyncio.Task] = {}
-_acquire_waiters: dict[str, int] = {}
+_acquire_waiters: dict[asyncio.Task, int] = {}
 
 # Hosts are model-supplied, so the circuit-breaker tables must not grow without
 # bound: past this many tracked hosts, expired entries are swept and, if that is
@@ -143,8 +143,18 @@ def _known_direct_url(url: str) -> bool:
     """Whether the URL itself identifies a resource that should skip browsers."""
     if _is_tika_document("", url) or _is_image_resource("", url):
         return True
-    path = (urlparse(url).path or "").lower()
-    return path.endswith((".json", ".xml", ".rss", ".atom", ".txt", ".csv"))
+    parsed = urlparse(url)
+    path = (parsed.path or "").lower()
+    if path.endswith((".json", ".xml", ".rss", ".atom", ".txt", ".csv")):
+        return True
+    host = (parsed.hostname or "").lower()
+    # Reddit's /oembed returns JSON without a .json extension and must never
+    # escalate to FlareSolverr on probe timeout or HTML error responses.
+    return path == "/oembed" and host in {
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+    }
 
 
 def _accepted(assessment: PageAssessment) -> bool:
@@ -546,7 +556,7 @@ async def acquire_page(url: str) -> dict:
     FlareSolverr/Firecrawl slot until it finishes on its own.
     """
     task = _acquire_inflight.get(url)
-    if task is None:
+    if task is None or task.done():
         task = asyncio.create_task(_acquire_page(url))
         _acquire_inflight[url] = task
 
@@ -560,22 +570,25 @@ async def acquire_page(url: str) -> dict:
                 done.exception()
 
         task.add_done_callback(completed)
-    _acquire_waiters[url] = _acquire_waiters.get(url, 0) + 1
+    # Key waiter counts by the specific task instance, not the URL string, so
+    # exiting waiters from a finished task cannot interfere with a new task for
+    # the same URL.
+    _acquire_waiters[task] = _acquire_waiters.get(task, 0) + 1
     try:
         # wait() does not propagate waiter cancellation to the shared task, so
         # the last waiter cancels it explicitly in the handler below.
         await asyncio.wait({task})
     except asyncio.CancelledError:
-        if _acquire_waiters.get(url, 0) <= 1 and not task.done():
+        if _acquire_waiters.get(task, 0) <= 1 and not task.done():
             task.cancel()
             # Later callers must start fresh rather than join a cancelled task.
             if _acquire_inflight.get(url) is task:
                 _acquire_inflight.pop(url, None)
         raise
     finally:
-        remaining = _acquire_waiters.get(url, 0) - 1
+        remaining = _acquire_waiters.get(task, 0) - 1
         if remaining > 0:
-            _acquire_waiters[url] = remaining
+            _acquire_waiters[task] = remaining
         else:
-            _acquire_waiters.pop(url, None)
+            _acquire_waiters.pop(task, None)
     return task.result()

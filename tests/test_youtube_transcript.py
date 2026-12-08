@@ -96,3 +96,55 @@ def test_format_timestamp_hours():
 
 def test_format_timestamp_truncates_fractional():
     assert _format_timestamp(65.9) == "1:05"
+
+
+# --------------------------- timeout session & redaction (#10, #13) ---------------------------
+
+def test_timeout_session_sets_default_timeout(monkeypatch):
+    import requests
+    import tools.youtube_transcript as yt
+
+    seen = []
+
+    def fake_super_request(self, *args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return "ok"
+
+    monkeypatch.setattr(requests.Session, "request", fake_super_request)
+    with yt._TimeoutSession(timeout=12.5) as session:
+        session.request("GET", "https://example.com")
+        session.request("GET", "https://example.com", timeout=3.0)
+    assert seen == [12.5, 3.0]
+
+
+def test_fetch_transcript_closes_session_and_redacts_proxy_password(monkeypatch):
+    from fastmcp.exceptions import ToolError
+    import tools.youtube_transcript as yt
+    from conftest import run
+
+    closed = []
+
+    class FakeSession(yt._TimeoutSession):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    class FailingClient:
+        def fetch(self, video_id, languages=None):
+            raise RuntimeError("ProxyError: auth failed for user:p@ssword at proxy.internal:8080")
+
+    async def inline_run_sync(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(yt, "_TimeoutSession", FakeSession)
+    monkeypatch.setattr(yt, "_build_client", lambda http_client=None: FailingClient())
+    monkeypatch.setattr(yt.anyio.to_thread, "run_sync", inline_run_sync)
+    monkeypatch.setattr(yt, "_transcript_cache", yt.TTLCache(0, 8))
+    monkeypatch.setattr(yt.cfg, "http_proxy_url", "http://user:p%40ssword@proxy.internal:8080")
+
+    with pytest.raises(ToolError) as exc:
+        run(yt.fetch_transcript(f"https://www.youtube.com/watch?v={VIDEO_ID}"))
+    assert closed == [True]
+    assert "p@ssword" not in str(exc.value)
+    assert "p%40ssword" not in str(exc.value)
+    assert "REDACTED" in str(exc.value)

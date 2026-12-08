@@ -116,3 +116,24 @@ def test_classifier_failure_leaves_deterministic_uncertain(monkeypatch, patch_ht
     out = run(pq.assess_page("https://example.com", 200, "<body>Short page</body>"))
     assert out.verdict is pq.PageVerdict.UNCERTAIN
     assert out.source == "deterministic"
+
+
+def test_classifier_failure_redacts_credentials_in_warning_log(
+    monkeypatch, patch_httpx, caplog
+):
+    monkeypatch.setattr(pq.cfg, "classifier_api_url", "http://user:s3cr%40t@classifier/v1")
+    monkeypatch.setattr(pq.cfg, "classifier_api_key", "key-xyz")
+    monkeypatch.setattr(pq.cfg, "classifier_model", "small-4b")
+
+    def boom(request: httpx.Request):
+        raise httpx.ConnectError("connect failed for http://user:s3cr@t@classifier/v1 (key-xyz)")
+
+    patch_httpx(boom)
+    with caplog.at_level("WARNING", logger=pq.log.name):
+        out = run(pq.assess_page("https://example.com", 200, "<body>Short page</body>"))
+    assert out.verdict is pq.PageVerdict.UNCERTAIN
+    assert caplog.records
+    logged = caplog.text
+    assert "s3cr@t" not in logged
+    assert "key-xyz" not in logged
+    assert "REDACTED" in logged

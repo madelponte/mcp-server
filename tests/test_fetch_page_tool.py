@@ -8,6 +8,7 @@ offline. FlareSolverr and Firecrawl fallbacks are disabled unless a test needs t
 import json
 from base64 import b64encode
 
+import httpx
 import pytest
 from fastmcp.exceptions import ToolError
 
@@ -1754,3 +1755,64 @@ def test_youtube_transcript_respects_offset(monkeypatch, tool_fns):
     assert out["content"] == "ABCDEFGHIJ"
     assert out["offset"] == 10
     assert "truncated" not in out
+
+
+# --------------------------- Reddit OAuth & archive redirects / token (#11) ---------------------------
+
+def test_reddit_token_rejects_null_access_token(monkeypatch, patch_httpx):
+    rd._invalidate_reddit_token()
+    monkeypatch.setattr(rd.cfg, "reddit_client_id", "cid")
+    monkeypatch.setattr(rd.cfg, "reddit_client_secret", "csec")
+    monkeypatch.setattr(rd.cfg, "reddit_user_agent", "test-ua/1.0")
+    patch_httpx(lambda req: httpx.Response(200, json={"access_token": None, "expires_in": 3600}))
+    with pytest.raises(RuntimeError, match="empty access token"):
+        run(rd._reddit_token())
+    assert rd._reddit_access_token is None
+
+
+def test_reddit_oauth_follows_redirect_and_invalidates_token_on_401(monkeypatch, patch_httpx):
+    rd._invalidate_reddit_token()
+    monkeypatch.setattr(rd.cfg, "reddit_client_id", "cid")
+    monkeypatch.setattr(rd.cfg, "reddit_client_secret", "csec")
+    monkeypatch.setattr(rd.cfg, "reddit_user_agent", "test-ua/1.0")
+    rd._reddit_access_token = "tok-1"
+    rd._reddit_access_token_expires_at = rd.time.monotonic() + 3600
+    rd._reddit_access_token_credentials = ("cid", "csec")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/comments/abc":
+            return httpx.Response(
+                302,
+                headers={"location": "/r/python/comments/abc/title"},
+            )
+        if request.url.path == "/comments/revoked":
+            return httpx.Response(401, text="Unauthorized")
+        return httpx.Response(200, json=[{"kind": "Listing"}, {"kind": "Listing"}])
+
+    patch_httpx(handler)
+    out = run(rd._fetch_reddit_oauth("https://www.reddit.com/comments/abc"))
+    assert out["status"] == 200
+    assert out["url"].endswith("/r/python/comments/abc/title")
+
+    # HTTP 401 must purge the cached token so the next call refreshes.
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        run(rd._fetch_reddit_oauth("https://www.reddit.com/comments/revoked"))
+    assert rd._reddit_access_token is None
+
+
+def test_reddit_archive_follows_same_host_redirect_and_blocks_cross_host(monkeypatch, patch_httpx):
+    monkeypatch.setattr(rd.cfg, "reddit_archive_api_url", "https://archive.example/api")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("ids") == "evil":
+            return httpx.Response(302, headers={"location": "https://evil.other/leak"})
+        if request.url.path == "/api/posts/search":
+            return httpx.Response(301, headers={"location": "https://archive.example/v2/posts/search"})
+        return httpx.Response(200, json={"data": [{"id": "abc"}]})
+
+    patch_httpx(handler)
+    _url, data = run(rd._reddit_archive_get_once("/posts/search", {"ids": "abc"}))
+    assert data == [{"id": "abc"}]
+
+    with pytest.raises(RuntimeError, match="unexpected host"):
+        run(rd._reddit_archive_get_once("/posts/search", {"ids": "evil"}))

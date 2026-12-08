@@ -190,3 +190,20 @@ def test_unparseable_body_falls_back_to_result(monkeypatch, patch_httpx, tool_fn
     out = json.loads(run(tool_fns["query_wolfram_alpha"](query="zorblax")))
     assert "data" not in out
     assert out["result"] == 'Query:\n"zorblax"'
+
+
+def test_http_error_redacts_stripped_appid_when_config_has_whitespace(
+    monkeypatch, patch_httpx, tool_fns
+):
+    _set_appid(monkeypatch, "  SECRET-APPID-123 \n")
+
+    def boom(request: httpx.Request):
+        raise httpx.ConnectError(
+            "failed connecting to https://www.wolframalpha.com/api/v1/llm-api?appid=SECRET-APPID-123"
+        )
+
+    patch_httpx(boom)
+    with pytest.raises(ToolError) as exc:
+        run(tool_fns["query_wolfram_alpha"](query="2 + 2"))
+    assert "SECRET-APPID-123" not in str(exc.value)
+    assert "REDACTED" in str(exc.value)

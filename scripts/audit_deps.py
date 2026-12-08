@@ -167,9 +167,14 @@ def repo_health(url: str) -> dict:
                 data = json.loads(out.stdout)
                 data["full_name"] = f"{owner}/{repo}"
                 return data
-        data = get_json(f"https://api.github.com/{path}", token=github_token())
-        data["full_name"] = f"{owner}/{repo}"
-        return data
+        raw = get_json(f"https://api.github.com/{path}", token=github_token())
+        return {
+            "archived": raw.get("archived"),
+            "pushed_at": raw.get("pushed_at"),
+            "stars": raw.get("stargazers_count"),
+            "issues": raw.get("open_issues_count"),
+            "full_name": f"{owner}/{repo}",
+        }
     except Exception as exc:  # noqa: BLE001 - reporting must never crash on metadata
         return {"error": str(exc)[:100]}
 
