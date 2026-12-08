@@ -486,3 +486,34 @@ def test_smtp_send_uses_verifying_tls_context(monkeypatch):
         email_tool._send(EmailMessage(), ["a@b.co"])
         ctx = seen["contexts"][-1]
         assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+
+
+def test_jail_attachment_path_catches_oserror_and_does_not_expand_tilde(tmp_path, monkeypatch):
+    """#30: OSError/RuntimeError in _jail_attachment_path raises ToolError without leaking root, and ~ isn't expanded."""
+    secret_root = tmp_path / "secret_jail_dir"
+    secret_root.mkdir()
+    monkeypatch.delenv("HOME", raising=False)
+    with pytest.raises(ToolError) as exc:
+        email_mod._jail_attachment_path("~/outside.txt", secret_root)
+    assert "secret_jail_dir" not in str(exc.value)
+
+    # Simulate ENAMETOOLONG / ELOOP / EACCES during resolve()
+    def boom_resolve(self, *args, **kwargs):
+        raise OSError(36, f"File name too long: {secret_root}/x")
+
+    monkeypatch.setattr(email_mod.Path, "resolve", boom_resolve)
+    with pytest.raises(ToolError) as exc2:
+        email_mod._jail_attachment_path("a" * 500, secret_root)
+    assert "secret_jail_dir" not in str(exc2.value)
+
+
+def test_build_message_omits_blank_to_header_when_to_is_empty():
+    """#30: When all `to` recipients are filtered out and only cc/bcc remain, omit To:."""
+    msg = email_mod._build_message(
+        [],
+        ["cc@example.com"],
+        "Subject",
+        "Body",
+    )
+    assert "To" not in msg
+    assert msg["Cc"] == "cc@example.com"

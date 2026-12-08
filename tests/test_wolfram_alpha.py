@@ -207,3 +207,28 @@ def test_http_error_redacts_stripped_appid_when_config_has_whitespace(
         run(tool_fns["query_wolfram_alpha"](query="2 + 2"))
     assert "SECRET-APPID-123" not in str(exc.value)
     assert "REDACTED" in str(exc.value)
+
+
+def test_structure_result_handles_crlf_merges_assumptions_and_resets_last_key():
+    """#29: CRLF blocks parse cleanly, empty Assumptions don't overwrite prior ones, and image-only sections reset last_key."""
+    body = (
+        'Query:\r\n"mercury"\r\n\r\n'
+        "Assumption:\r\n"
+        'Assuming "mercury" is a planet\r\n'
+        "To use as an element set assumption=*C.mercury-_*Element-\r\n\r\n"
+        "Assumption:\r\n"
+        "Assuming default units\r\n\r\n"
+        "Result:\r\n4879 km\r\n\r\n"
+        "Plot:\r\nimage: https://example.com/plot.png\r\n\r\n"
+        "Unlabeled trailing note\r\n"
+    )
+    out = wolfram._structure_result(body, "mercury")
+    assert out["assumptions"] == {
+        "used": "a planet",
+        "alternatives": [
+            {"description": "an element", "assumption": "*C.mercury-_*Element-"}
+        ],
+    }
+    assert out["data"]["Result"] == "4879 km"
+    # Trailing unlabeled text must NOT be concatenated onto "Result" after the empty "Plot" section.
+    assert out["data"]["answer"] == "Unlabeled trailing note"

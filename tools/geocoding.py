@@ -210,9 +210,23 @@ _CATEGORY_FILTERS: dict[str, list[str]] = {
     "airport": ['["aeroway"="aerodrome"]'],
 }
 
+def _category_pattern(key: str) -> re.Pattern:
+    """Compile a word-boundary regex for a category key, allowing simple English plurals."""
+    if len(key) > 2 and key.endswith("y") and key[-2] not in "aeiou":
+        body = re.escape(key[:-1]) + r"(?:y|ies)"
+    elif key.endswith(("ch", "sh", "x", "s", "z")):
+        body = re.escape(key) + r"(?:es)?"
+    else:
+        body = re.escape(key) + r"s?"
+    return re.compile(rf"\b{body}\b")
+
+
 # Categories sorted longest-key-first so multi-word keys ("fast food") win over
 # the shorter substrings they contain ("food").
-_CATEGORY_ITEMS = sorted(_CATEGORY_FILTERS.items(), key=lambda kv: -len(kv[0]))
+_CATEGORY_ITEMS = [
+    (key, _category_pattern(key), filters)
+    for key, filters in sorted(_CATEGORY_FILTERS.items(), key=lambda kv: -len(kv[0]))
+]
 
 # Food-place defaults used when only a diet is given (e.g. "vegan").
 _FOOD_FILTERS = ['["amenity"~"restaurant|cafe|fast_food"]']
@@ -246,6 +260,12 @@ _PRIMARY_KEYS = (
 )
 
 
+_DIET_ITEMS = [
+    (word, re.compile(rf"\b{re.escape(word)}\b"), tag)
+    for word, tag in _DIET_TAGS.items()
+]
+
+
 def _build_filters(category: str) -> list[str]:
     """Translate a natural-language category into Overpass tag filters.
 
@@ -256,15 +276,15 @@ def _build_filters(category: str) -> list[str]:
     text = (category or "").lower().strip()
 
     diet_tag = None
-    for word, tag in _DIET_TAGS.items():
-        if word in text:
+    for _word, pattern, tag in _DIET_ITEMS:
+        if pattern.search(text):
             diet_tag = tag
-            text = text.replace(word, " ").strip()
+            text = pattern.sub(" ", text).strip()
             break
 
     base_filters = None
-    for key, filters in _CATEGORY_ITEMS:
-        if key in text:
+    for _key, pattern, filters in _CATEGORY_ITEMS:
+        if pattern.search(text):
             base_filters = filters
             break
 
@@ -1198,6 +1218,10 @@ def register(mcp: FastMCP) -> None:
             nearby_towns_limit, cfg.max_nearby_towns, cfg.max_nearby_towns
         )
         payload["nearby_towns_radius_m"] = cfg.nearby_towns_radius_m
-        payload["nearby_towns"] = await _nearby_towns(lat, lon, towns_n, center_name)
+        try:
+            payload["nearby_towns"] = await _nearby_towns(lat, lon, towns_n, center_name)
+        except ToolError as exc:
+            log.warning("Secondary nearby_towns Overpass lookup failed: %s", exc)
+            payload["nearby_towns"] = []
 
         return structured_result(log, "find_nearby_places", payload)

@@ -82,42 +82,42 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
 
 ## Medium Severity (Logic, Reliability & Data Integrity)
 
-- [ ] **15. Pooled direct-fetch `httpx.AsyncClient` persists cookies across requests and MCP clients**
+- [x] **15. Pooled direct-fetch `httpx.AsyncClient` persists cookies across requests and MCP clients**
   - **Location:** `tools/web_fetch.py` (`_fetch_client`)
   - **Issue:** Default `CookieJar` accumulates `Set-Cookie` headers indefinitely (memory leak) and leaks session cookies across different authenticated MCP clients.
   - **Fix:** Disable cookie persistence on the pooled direct-fetch client.
 
-- [ ] **16. Protocol-relative URLs bypass `_assert_fetched_url_allowed`, while checking `ogUrl` causes false `SSRFError`s**
+- [x] **16. Protocol-relative URLs bypass `_assert_fetched_url_allowed`, while checking `ogUrl` causes false `SSRFError`s**
   - **Location:** `tools/web_fetch.py` (`_assert_fetched_url_allowed`, `_firecrawl_fetch`)
   - **Issue:** `if not parsed.scheme: return` skips `//169.254.169.254/...` (`netloc` non-empty). Conversely, `_firecrawl_fetch` SSRF-checks page-authored `<meta property="og:url">`, causing false `SSRFError`s on public sites with dev/staging `og:url` tags.
   - **Fix:** Validate protocol-relative URLs with non-empty `netloc` and stop treating `ogUrl` metadata as a fetched navigation URL.
 
-- [ ] **17. Final redirected URL is discarded across transports**
+- [x] **17. Final redirected URL is discarded across transports**
   - **Location:** `tools/web_fetch.py` (`_httpx_fetch`, `_direct_resource_fetch`, `_render_with_flaresolverr`, `_render_with_firecrawl`), `tools/page_acquire.py` (`_acquire_page`, `_direct_result`)
   - **Issue:** If an extensionless URL redirects to a `.pdf` returning an HTML challenge, `_direct_resource_fetch` uses `current` (`.pdf`) and returns `is_html=False`, but `_acquire_page` passes pre-redirect `url` to `_direct_result`, bypassing `html_at_document_url`, Firecrawl, and quality checks — caching and returning the raw HTML challenge. Discarding final URLs also breaks relative link/image resolution in `web_extract.py`.
   - **Fix:** Return and propagate the final resolved URL from direct and browser transports.
 
-- [ ] **18. Authoritative 404/410/451 HTML at document URLs hits Firecrawl; `_firecrawl_document` feeds Markdown into HTML DOM assessor without `probe_status`**
+- [x] **18. Authoritative 404/410/451 HTML at document URLs hits Firecrawl; `_firecrawl_document` feeds Markdown into HTML DOM assessor without `probe_status`**
   - **Location:** `tools/page_acquire.py` (`_acquire_page`, `_firecrawl_document`)
   - **Issue:** Because `_direct_resource_fetch` returns `is_html=False` for document URLs serving HTML, 404/410/451 HTML error pages skip `_AUTHORITATIVE_HTML_ERROR_STATUSES` and spend paid Firecrawl credits. `_firecrawl_document` then passes Markdown to HTML-parsing `assess_page` without `probe_status`, breaking soft-404 detection and misclassifying short documents as `UNCERTAIN`/`BLOCKED`.
   - **Fix:** Check `_AUTHORITATIVE_HTML_ERROR_STATUSES` before escalating `html_at_document_url` to Firecrawl, and assess recovered Markdown appropriately (with `probe_status`).
 
-- [ ] **19. Legitimate long articles with embedded CAPTCHA/verification widgets are falsely rejected as `BLOCKED`**
+- [x] **19. Legitimate long articles with embedded CAPTCHA/verification widgets are falsely rejected as `BLOCKED`**
   - **Location:** `tools/page_quality.py` (`deterministic_assessment`)
   - **Issue:** `if challenge_language and (interactive > 0 or (word_count < 120 and paragraphs < 2)):` ORs `interactive > 0` outside the low-content check, rejecting substantive articles that mention `"captcha"`/`"access denied"`/`"security check"` and contain any newsletter/comment Turnstile/reCAPTCHA form.
   - **Fix:** Gate the `interactive > 0` branch on low document content/structure so substantive `<article>`/`<main>` pages are not falsely blocked.
 
-- [ ] **20. Unbounded recursive JSON-LD traversal crashes with `RecursionError`**
+- [x] **20. Unbounded recursive JSON-LD traversal crashes with `RecursionError`**
   - **Location:** `tools/web_extract.py` (`_toc_from_jsonld`, `_description_from_jsonld`, `_metadata_image_descriptions`)
   - **Issue:** Deeply nested untrusted JSON-LD (~1,500 nested arrays, ~3 KB) parses fine in `json.loads` but crashes recursive `walk(obj)` with `RecursionError` on every HTML extraction path.
   - **Fix:** Replace recursive `walk` with an iterative stack with a depth/node bound.
 
-- [ ] **21. `_heading_text` leaks HTML comments and `<script>`/`<style>`/`<svg>` text**
+- [x] **21. `_heading_text` leaks HTML comments and `<script>`/`<style>`/`<svg>` text**
   - **Location:** `tools/web_extract.py` (`_heading_text`)
   - **Issue:** `heading.find_all(string=True)` yields `bs4.Comment` nodes (common in React/Vue SSR) and `<script>`/`<style>`/`<svg>` text, polluting headings/TOC/anchors and breaking `section=` lookup.
   - **Fix:** Skip non-plain `NavigableString` subclasses (`Comment`, `ProcessingInstruction`, `Declaration`, `Doctype`, `Stylesheet`, `Script`) and text inside `script`/`style`/`noscript`/`template`/`svg`.
 
-- [ ] **22. DOM extraction ordering & scoping bugs in `web_extract.py`**
+- [x] **22. DOM extraction ordering & scoping bugs in `web_extract.py`**
   - **Location:** `tools/web_extract.py` (`_markdown_from_soup`, `_prominent_image_records`, `_find_section`)
   - **Issue:**
     - `<aside>` and site `<footer>` are decomposed *before* footnote `id_map` is built, breaking citations to footnotes inside `<aside>`/`<footer>`.
@@ -125,17 +125,17 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
     - `_find_section` walks past `<article>`/`<main>` into sidebars/footers on the last section, and its fallback for `<div>`-based sections duplicates nested text at every DOM depth with an `O(N²)` membership check.
   - **Fix:** Build footnote `id_map` before decomposing `<aside>`/`<footer>`; exclude `noscript`/`template`/`script`/`style`/`svg` before image replacement; scope `_find_section` to main content and deduplicate leaf blocks cleanly.
 
-- [ ] **23. Hedging stall, unsafe `_cancel`, and swallowed `SSRFError` in `page_acquire.py`**
+- [x] **23. Hedging stall, unsafe `_cancel`, and swallowed `SSRFError` in `page_acquire.py`**
   - **Location:** `tools/page_acquire.py` (`_firecrawl`, `_firecrawl_document`, `_cancel`, `_hedged_browser_fetch`)
   - **Issue:** If `browser_task` fails quickly during hedged fetch, `_hedged_browser_fetch` sleeps for the full remaining `firecrawl_hedge_delay_seconds`. `_cancel(task)` can raise out of the first cancel before cancelling the second task and omits retrieving exceptions on already-done losing tasks. `_firecrawl`/`_firecrawl_document` swallow `SSRFError`/`DownloadTooLargeError` instead of re-raising like `_browser`.
   - **Fix:** Cancel the hedge sleep immediately when `browser_task` fails, make `_cancel` exception-safe and always retrieve completed task exceptions, and re-raise `SSRFError`/`DownloadTooLargeError` in Firecrawl helpers.
 
-- [ ] **24. Multi-byte UTF-8 split at byte 4096 breaks JSON sniffing; Chromium error detector false-positives**
+- [x] **24. Multi-byte UTF-8 split at byte 4096 breaks JSON sniffing; Chromium error detector false-positives**
   - **Location:** `tools/web_fetch.py` (`_sniff_textlike_ctype`, `_chromium_network_error_code`)
   - **Issue:** `body[:4096].decode("utf-8")` fails when a multi-byte UTF-8 char straddles byte 4096, rejecting valid JSON with generic `Content-Type`. `_chromium_network_error_code` rejects legitimate articles discussing `"This site can't be reached"` + `ERR_*` and runs `html.lower()` on the full HTML on the event loop.
   - **Fix:** Use `codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)` for sniffing; require small/error-page markers (`chrome-error://` / `id="main-frame-error"`) in `_chromium_network_error_code`.
 
-- [ ] **25. Stock Data (`stock_data.py`) calculation, parsing, and cancellation bugs**
+- [x] **25. Stock Data (`stock_data.py`) calculation, parsing, and cancellation bugs**
   - **Location:** `tools/stock_data.py` (`_metric_matches`, `_yfinance_profile`, `_yfinance_insider_transactions`, `_yfinance_earnings`, `_yfinance_ownership`, `_fmp_earnings`, `_finnhub_search`, `get_company_data`)
   - **Issue:**
     - `_metric_matches` has `label_key in target` without empty-key guard (empty labels match everything; `"EBIT"` matches `"ebitda"`; `"Cash"` matches `"freecashflow"`).
@@ -146,17 +146,17 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
     - `_finnhub_search` slices `[:10]` before `_resolve_symbol` looks for an exact ticker match.
   - **Fix:** Guard empty `label_key` and remove inverted substring match; stop scaling percent-valued `dividendYield`; add a `pd.isna`-safe date/text helper; re-raise non-`Exception` `BaseException`s; use `abs(estimate)`; promote exact Finnhub matches before slicing.
 
-- [ ] **26. Geocoding category substring hijacking & secondary `_nearby_towns` failure discarding POI results**
+- [x] **26. Geocoding category substring hijacking & secondary `_nearby_towns` failure discarding POI results**
   - **Location:** `tools/geocoding.py` (`_build_filters`, `find_nearby_places`)
   - **Issue:** `if key in text:` matches `"bar"` in `"Barbecue"`/`"Barnes & Noble"`, `"pub"` in `"Publix"`, `"park"` in `"Warby Parker"`, `"vet"` in `"Velvet Taco"`, `"atm"` in `"Oatmeal"`, `"mall"` in `"Small plates"`. Separately, an Overpass failure in the secondary `_nearby_towns` call propagates `ToolError` and discards already-succeeded POI results.
   - **Fix:** Match category keys on word boundaries; catch `ToolError` around `_nearby_towns` and degrade to `nearby_towns: []`.
 
-- [ ] **27. Brave retry logic applies `X-RateLimit-Reset` on non-429 errors with remaining quota**
+- [x] **27. Brave retry logic applies `X-RateLimit-Reset` on non-429 errors with remaining quota**
   - **Location:** `tools/web_search.py` (`_retry_after_seconds`, `_post_brave_with_retry`)
   - **Issue:** On 502/503/504 responses carrying `X-RateLimit-Remaining > 0`, `exhausted_resets` is empty so `_retry_after_seconds` falls back to `min(resets)`, delaying or aborting retries unnecessarily.
   - **Fix:** Only use `X-RateLimit-Reset` on HTTP 429 or when `exhausted_resets` is non-empty.
 
-- [ ] **28. YouTube / Reddit / `fetch_page` edge bugs**
+- [x] **28. YouTube / Reddit / `fetch_page` edge bugs**
   - **Location:** `tools/youtube_transcript.py`, `tools/reddit.py`, `tools/fetch_page.py`
   - **Issue:**
     - `youtube_transcript.py:58,87,108`: Case-sensitive scheme check misses `HTTPS://...`; `/shorts|embed|live|v/` regex lacks a `(?:/|$)` boundary, truncating non-ID paths.
@@ -166,22 +166,22 @@ Tracked findings from the codebase audit. Items are ordered by severity and prio
     - `reddit.py:381-451`: OAuth listings are uncompacted (breaking `query=`) and uncached (re-fetching on every `offset=` page).
     - `fetch_page.py:818-822,987-989,1190,1218`: Truncation hints suggest `section=` on documents (which ignore `section=`) or `query=`/`section=` when already set.
 
-- [ ] **29. Wolfram parser bugs (CRLF, overwritten assumptions, empty sections)**
+- [x] **29. Wolfram parser bugs (CRLF, overwritten assumptions, empty sections)**
   - **Location:** `tools/wolfram_alpha.py` (`_structure_result`, `_parse_assumptions`)
   - **Issue:** `re.split(r"\n[ \t]*\n", ...)` breaks on `\r\n\r\n`; a later empty `Assumption:` block overwrites earlier parsed `assumptions` with `None`; image-only sections leave `last_key` pointing at the prior section so unlabeled blocks are misattributed.
   - **Fix:** Normalize `\r\n` → `\n`, preserve/merge `assumptions`, and reset `last_key = None` on empty/skipped labeled sections.
 
-- [ ] **30. `send_email` uncaught `OSError` leaks `EMAIL_ATTACHMENT_ROOT` & empty `To:` header on all-filtered `recipients`**
+- [x] **30. `send_email` uncaught `OSError` leaks `EMAIL_ATTACHMENT_ROOT` & empty `To:` header on all-filtered `recipients`**
   - **Location:** `tools/email.py` (`_jail_attachment_path`, `_prepare_attachments`, `_build_message`)
   - **Issue:** `_jail_attachment_path` runs outside `try/except OSError` (`ENAMETOOLONG`/`ELOOP`/`EACCES` escape and leak `EMAIL_ATTACHMENT_ROOT`), and `.expanduser()` on caller input can raise `RuntimeError` if `HOME` is unset. When all `recipients` are invalid/disallowed but `cc`/`bcc` survive, `msg["To"] = ""` emits a blank `To:` header.
   - **Fix:** Catch `(OSError, ValueError, RuntimeError)` inside `_jail_attachment_path`, drop `.expanduser()` on untrusted paths, and omit blank `To:` (or require at least one valid/allowed `to` recipient).
 
-- [ ] **31. `audit_deps.py` multi-line `# via` misclassification, OSV outage exit 0, and `REPO-IDLE` ignored by `--fail-on stale`**
+- [x] **31. `audit_deps.py` multi-line `# via` misclassification, OSV outage exit 0, and `REPO-IDLE` ignored by `--fail-on stale`**
   - **Location:** `scripts/audit_deps.py` (`parse_lock`, `main`)
   - **Issue:** Single-line `# via` regex misclassifies 8/18 direct packages in `requirements-dev.txt`; OSV errors are overwritten by `repo_health` errors, mislabelled as repo lookup failures, and exit `0` under `--fail-on vulnerable`; `REPO-IDLE` (rank 5) is ignored by `--fail-on stale` (threshold 4).
   - **Fix:** Support multi-line `# via` blocks and `-r` includes in `.in` files; track `osv_error` separately and fail closed under `--fail-on vulnerable`; include `REPO-IDLE` under `--fail-on stale`.
 
-- [ ] **32. CI Trivy image scan races `docker-publish.yml` on push to `main`**
+- [x] **32. CI Trivy image scan races `docker-publish.yml` on push to `main`**
   - **Location:** `.github/workflows/codeql.yml` (`image-scan`)
   - **Issue:** Runs on `push: branches: [main]` in parallel with `docker-publish.yml`, pulling `:latest` before the new image is published and scanning the previous image.
   - **Fix:** Trigger `image-scan` on `workflow_run` after `Build and Publish Docker image` completes (plus the weekly schedule), or run Trivy as a job inside `docker-publish.yml` after push.

@@ -137,3 +137,43 @@ def test_classifier_failure_redacts_credentials_in_warning_log(
     assert "s3cr@t" not in logged
     assert "key-xyz" not in logged
     assert "REDACTED" in logged
+
+
+def test_long_article_with_embedded_captcha_widget_is_accepted():
+    """#19: Substantive article mentioning CAPTCHA with a newsletter Turnstile form is not BLOCKED."""
+    html = (
+        "<html><body><article><h1>How CAPTCHA systems affect accessibility</h1>"
+        + "".join(
+            f"<p>Paragraph {i} explains how security check mechanisms work across modern web platforms "
+            "and how accessible alternatives improve user experience without friction.</p>"
+            for i in range(6)
+        )
+        + '<form id="newsletter-captcha" action="/subscribe">'
+        '<iframe title="Cloudflare verification widget" src="https://challenges.example/turnstile"></iframe>'
+        '<button type="submit">Subscribe</button></form>'
+        "</article></body></html>"
+    )
+    out = pq.deterministic_assessment(200, html)
+    assert out.verdict is pq.PageVerdict.ACCEPT
+
+
+def test_markdown_document_assessment_detects_structure_and_soft_404():
+    """#18: Markdown documents should use Markdown metrics rather than HTML DOM parsing."""
+    md = (
+        "# Quarterly Financial Report\n\n"
+        "Revenue grew steadily across all major product segments during the quarter.\n\n"
+        "Operating expenses remained disciplined while customer retention improved."
+    )
+    ok = pq.deterministic_assessment(200, md, content_type="text/markdown")
+    assert ok.verdict is pq.PageVerdict.ACCEPT
+    assert ok.metrics["headings"] == 1
+    assert ok.metrics["paragraphs"] == 2
+
+    soft404 = pq.deterministic_assessment(
+        200,
+        "# Page Not Found\n\nSorry, that file is no longer available.",
+        probe_status=403,
+        content_type="text/markdown",
+    )
+    assert soft404.verdict is pq.PageVerdict.UNUSABLE
+    assert soft404.reason == "soft_404_after_http_403"

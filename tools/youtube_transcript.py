@@ -56,7 +56,7 @@ def _extract_video_id(url_or_id: str) -> str:
     if _VIDEO_ID_RE.match(s):
         return s
 
-    if not s.startswith(("http://", "https://")):
+    if not s.lower().startswith(("http://", "https://")):
         s = "https://" + s
 
     parsed = urlparse(s)
@@ -85,7 +85,7 @@ def _extract_video_id(url_or_id: str) -> str:
             if _VIDEO_ID_RE.match(candidate):
                 return candidate
 
-        m = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})", path)
+        m = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})(?:/|$)", path)
         if m:
             return m.group(1)
 
@@ -106,7 +106,7 @@ def is_youtube_video_url(url: str) -> bool:
     couldn't actually handle.
     """
     s = (url or "").strip()
-    if not s.startswith(("http://", "https://")):
+    if not s.lower().startswith(("http://", "https://")):
         return False
     try:
         _extract_video_id(s)
@@ -245,15 +245,6 @@ async def fetch_transcript(
 
         body = "\n".join(lines) if include_ts else " ".join(lines)
 
-        truncated_note = ""
-        max_chars = cfg.max_characters
-        if max_chars and len(body) > max_chars:
-            body = body[:max_chars].rsplit(" ", 1)[0] + " …"
-            truncated_note = (
-                f"\n\n[Note: transcript truncated to {max_chars} characters "
-                "by tool configuration.]"
-            )
-
         header = (
             f"Transcript for YouTube video {video_id}\n"
             f"Language: {language} ({language_code}) — {kind}\n"
@@ -262,7 +253,10 @@ async def fetch_transcript(
             "---"
         )
 
-        result = f"{header}\n{body}{truncated_note}"
+        # Return the full transcript; fetch_page applies `query=` filtering
+        # before enforcing the combined max_characters / max_page_chars cap
+        # with structured `truncated` / `next_offset` paging metadata.
+        result = f"{header}\n{body}"
         _transcript_cache.set(cache_key, result)
         return result
 

@@ -780,3 +780,45 @@ def test_find_nearby_places_name_search_query_is_key_constrained(monkeypatch, to
     assert '["name"~"Starbucks",i](' not in ql  # never name-only, then `(around:`
     for key in geo._NAME_SEARCH_KEYS:
         assert f'["name"~"Starbucks",i]["{key}"]' in ql
+
+
+@pytest.mark.parametrize(
+    "brand",
+    ["Barbecue", "Barnes & Noble", "Publix", "Warby Parker", "Velvet Taco", "Oatmeal", "Small plates"],
+)
+def test_build_filters_uses_word_boundaries_not_substrings(brand):
+    """#26: Brand names containing short category substrings fall back to name search."""
+    filters = geo._build_filters(brand)
+    assert all('"name"~' in f for f in filters), f"{brand!r} was hijacked: {filters}"
+
+
+@pytest.mark.parametrize(
+    "plural, expected",
+    [
+        ("bars", '["amenity"="bar"]'),
+        ("cafes", '["amenity"="cafe"]'),
+        ("pharmacies", '["amenity"="pharmacy"]'),
+        ("gas stations", '["amenity"="fuel"]'),
+        ("churches", '["amenity"="place_of_worship"]["religion"="christian"]'),
+    ],
+)
+def test_build_filters_still_matches_plural_categories(plural, expected):
+    assert expected in geo._build_filters(plural)
+
+
+def test_find_nearby_places_degrades_gracefully_when_nearby_towns_fails(monkeypatch, tool_fns):
+    """#26: A failure in the secondary _nearby_towns Overpass query must not discard POIs."""
+    import json as _json
+
+    async def fake_overpass(query_ql):
+        return [{"type": "node", "lat": 45.001, "lon": -122.001, "tags": {"name": "Bean Co", "amenity": "cafe"}}]
+
+    async def failing_towns(*args, **kwargs):
+        raise ToolError("Overpass timed out")
+
+    monkeypatch.setattr(geo, "_overpass", fake_overpass)
+    monkeypatch.setattr(geo, "_nearby_towns", failing_towns)
+    out = _json.loads(run(tool_fns["find_nearby_places"](category="cafe", latitude=45.0, longitude=-122.0)))
+    assert out["count"] == 1
+    assert out["results"][0]["name"] == "Bean Co"
+    assert out["nearby_towns"] == []

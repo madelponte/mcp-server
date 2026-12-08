@@ -189,7 +189,7 @@ def test_direct_resource_probe_identifies_octet_stream_html(monkeypatch, patch_h
         )
 
     patch_httpx(handler)
-    status, _headers, body, ctype, is_html = run(
+    status, _headers, body, ctype, is_html, final_url = run(
         web_fetch._direct_resource_fetch(
             "https://example.com/generic", 5, "t", False
         )
@@ -198,13 +198,14 @@ def test_direct_resource_probe_identifies_octet_stream_html(monkeypatch, patch_h
     assert body == b""
     assert ctype == "text/html"
     assert is_html is True
+    assert final_url == "https://example.com/generic"
 
 
 def test_direct_resource_probe_keeps_json(monkeypatch, patch_httpx):
     patch_httpx(lambda request: httpx.Response(
         200, content=b'{"ok":true}', headers={"content-type": "application/octet-stream"}
     ))
-    _status, _headers, body, ctype, is_html = run(
+    _status, _headers, body, ctype, is_html, final_url = run(
         web_fetch._direct_resource_fetch(
             "https://example.com/api", 5, "t", False
         )
@@ -212,6 +213,7 @@ def test_direct_resource_probe_keeps_json(monkeypatch, patch_httpx):
     assert body == b'{"ok":true}'
     assert ctype == "application/json"
     assert is_html is False
+    assert final_url == "https://example.com/api"
 
 
 def test_direct_resource_probe_keeps_binary(monkeypatch, patch_httpx):
@@ -219,7 +221,7 @@ def test_direct_resource_probe_keeps_binary(monkeypatch, patch_httpx):
     patch_httpx(lambda request: httpx.Response(
         200, content=png, headers={"content-type": "image/png"}
     ))
-    _status, _headers, body, ctype, is_html = run(
+    _status, _headers, body, ctype, is_html, final_url = run(
         web_fetch._direct_resource_fetch(
             "https://example.com/image.png", 5, "t", False
         )
@@ -227,6 +229,7 @@ def test_direct_resource_probe_keeps_binary(monkeypatch, patch_httpx):
     assert body == png
     assert ctype == "image/png"
     assert is_html is False
+    assert final_url == "https://example.com/image.png"
 
 
 # --------------------------- download size cap ---------------------------
@@ -253,7 +256,7 @@ def test_download_cap_allows_within_limit(patch_httpx):
         return httpx.Response(200, content=b"small", headers={"content-type": "text/plain"})
 
     patch_httpx(handler)
-    status, _headers, body, ctype = run(
+    status, _headers, body, ctype, _final_url = run(
         web_fetch._httpx_fetch(
             "https://example.com/ok", timeout=5, user_agent="t",
             verify_ssl=False, max_bytes=1000,
@@ -269,7 +272,7 @@ def test_download_cap_zero_is_unbounded(patch_httpx):
         return httpx.Response(200, content=big, headers={"content-type": "text/plain"})
 
     patch_httpx(handler)
-    _status, _headers, body, _ctype = run(
+    _status, _headers, body, _ctype, _final_url = run(
         web_fetch._httpx_fetch(
             "https://example.com/big", timeout=5, user_agent="t",
             verify_ssl=False, max_bytes=0,
@@ -346,7 +349,7 @@ def test_firecrawl_fetch_uses_v2_scrape_contract(patch_httpx):
         return httpx.Response(200, json=payload)
 
     patch_httpx(handler)
-    status, ctype, html, title = run(
+    status, ctype, html, title, final_url = run(
         web_fetch._firecrawl_fetch(
             "https://example.com/page",
             api_url="https://api.firecrawl.dev/v2/scrape",
@@ -367,6 +370,7 @@ def test_firecrawl_fetch_uses_v2_scrape_contract(patch_httpx):
     assert ctype == "text/html; charset=utf-8"
     assert "Rendered content." in html
     assert title == "Canonical page title"
+    assert final_url == "https://example.com/page"
 
 
 def test_firecrawl_fetch_can_request_markdown_for_document(patch_httpx):
@@ -386,7 +390,7 @@ def test_firecrawl_fetch_can_request_markdown_for_document(patch_httpx):
         )
 
     patch_httpx(handler)
-    status, ctype, text, title = run(
+    status, ctype, text, title, final_url = run(
         web_fetch._firecrawl_fetch(
             "https://example.com/report.pdf",
             api_url="https://api.firecrawl.dev/v2/scrape",
@@ -400,6 +404,7 @@ def test_firecrawl_fetch_can_request_markdown_for_document(patch_httpx):
     assert ctype == "text/markdown"
     assert text == "Extracted protected PDF text."
     assert title == "Report"
+    assert final_url == "https://example.com/report.pdf"
 
 
 def test_firecrawl_fetch_surfaces_api_error(patch_httpx):
@@ -909,7 +914,7 @@ def test_httpx_fetch_decodes_all_supported_content_encodings(patch_httpx, kind):
             headers={"Content-Encoding": enc, "Content-Type": "text/plain"},
         )
     )
-    status, _hdrs, body, _ctype = run(
+    status, _hdrs, body, _ctype, _final_url = run(
         web_fetch._httpx_fetch(
             "https://example.com/compressed",
             timeout=5,
@@ -1032,3 +1037,90 @@ def test_tika_blocks_gzip_decompression_bomb(monkeypatch):
     monkeypatch.setattr(web_fetch.httpx, "stream", stream)
     with pytest.raises(DownloadTooLargeError):
         web_fetch._tika_extract(b"%PDF", "http://tika:9998", max_output_bytes=4096)
+
+
+def test_pooled_fetch_client_does_not_persist_cookies(patch_httpx):
+    """#15: Cookies set by one response must never be sent on later fetches."""
+    seen_cookies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            content=b"ok",
+            headers={
+                "Content-Type": "text/plain",
+                "Set-Cookie": "session=secret-token; Path=/",
+            },
+        )
+
+    patch_httpx(handler)
+    run(web_fetch._httpx_fetch("https://example.com/a", 5, "t", False))
+    run(web_fetch._httpx_fetch("https://example.com/b", 5, "t", False))
+    assert seen_cookies == [None, None]
+    assert len(web_fetch._fetch_client(False).cookies) == 0
+
+
+def test_assert_fetched_url_allowed_blocks_protocol_relative_private_host(monkeypatch):
+    """#16: Protocol-relative URLs with a host authority must still be SSRF-checked."""
+    _clear_allowlist(monkeypatch)
+    with pytest.raises(SSRFError):
+        run(web_fetch._assert_fetched_url_allowed("//169.254.169.254/latest/meta-data/"))
+    with pytest.raises(SSRFError):
+        run(web_fetch._assert_fetched_url_allowed("\\\\169.254.169.254\\secret"))
+    # Path-relative URLs with no host authority remain ignored.
+    run(web_fetch._assert_fetched_url_allowed("/relative/path"))
+
+
+def test_firecrawl_ignores_private_og_url_metadata(monkeypatch, patch_httpx):
+    """#16: Page-authored <meta property='og:url'> pointing at localhost must not raise SSRFError."""
+    _clear_allowlist(monkeypatch)
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    payload = {
+        "success": True,
+        "data": {
+            "html": "<html><body><article><p>Public page.</p></article></body></html>",
+            "metadata": {
+                "statusCode": 200,
+                "url": "https://example.com/final",
+                "sourceURL": "https://example.com/start",
+                "ogUrl": "http://localhost:3000/dev-preview",
+            },
+        },
+    }
+    patch_httpx(lambda req: httpx.Response(200, json=payload))
+    status, _ctype, _html, _title, final_url = run(
+        web_fetch._firecrawl_fetch(
+            "https://example.com/start",
+            api_url="https://api.firecrawl.dev/v2/scrape",
+            api_key="fc-test",
+            timeout_seconds=30,
+        )
+    )
+    assert status == 200
+    assert final_url == "https://example.com/final"
+
+
+def test_sniff_textlike_handles_multibyte_utf8_split_at_4096():
+    """#24: Valid JSON whose multi-byte UTF-8 char straddles byte 4096 must still sniff as JSON."""
+    prefix = b'{"data":"' + (b"a" * (4095 - 9))
+    # Place a 3-byte UTF-8 character ("€" = E2 82 AC) starting at index 4095.
+    assert len(prefix) == 4095
+    body = prefix + "€".encode("utf-8") + b'"}'
+    assert web_fetch._sniff_textlike_ctype(body, "application/octet-stream") == "application/json"
+
+
+def test_chromium_error_detector_ignores_troubleshooting_articles():
+    """#24: Articles quoting 'This site can't be reached' + ERR_* are not Chrome errors."""
+    article = (
+        "<html><body><article><h1>How to fix This site can't be reached</h1>"
+        "<p>If Chrome shows ERR_CONNECTION_REFUSED or ERR_HTTP2_PROTOCOL_ERROR, "
+        "check your proxy and TLS settings.</p></article></body></html>"
+    )
+    assert _chromium_network_error_code(article) is None
+    # Huge documents are skipped without raising or matching.
+    huge = '<div id="main-frame-error">ERR_HTTP2_PROTOCOL_ERROR</div>' + ("x" * 300000)
+    assert _chromium_network_error_code(huge) is None

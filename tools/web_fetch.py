@@ -11,6 +11,7 @@ dicts are raw artifacts (status / content-type / text-or-bytes / via).
 
 import asyncio
 import codecs
+from http import cookiejar
 import ipaddress
 import json
 import logging
@@ -71,16 +72,31 @@ def _cache_page(url: str, fetched: dict) -> None:
     _page_cache.set(url, fetched)
 
 
+class _NullCookiePolicy(cookiejar.DefaultCookiePolicy):
+    """Cookie policy that never stores or returns cookies on pooled clients."""
+
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
+
+
 def _fetch_client(verify_ssl: bool) -> httpx.AsyncClient:
     """Return the shared direct-fetch client for `verify_ssl`, building it once.
 
     `follow_redirects` is off (redirects are followed by hand so each hop is
-    SSRF-checked); the User-Agent, timeout, and Accept headers are supplied
-    per-request by `_httpx_fetch`, since only `verify` must be fixed at
-    construction time."""
+    SSRF-checked); cookies are disabled so session state cannot leak across
+    requests or MCP clients and the jar cannot grow unboundedly; the User-Agent,
+    timeout, and Accept headers are supplied per-request by `_httpx_fetch`,
+    since only `verify` must be fixed at construction time."""
     client = _fetch_clients.get(verify_ssl)
     if client is None or client.is_closed:
-        client = httpx.AsyncClient(follow_redirects=False, verify=verify_ssl)
+        client = httpx.AsyncClient(
+            follow_redirects=False,
+            verify=verify_ssl,
+            cookies=cookiejar.CookieJar(policy=_NullCookiePolicy()),
+        )
         _fetch_clients[verify_ssl] = client
     return client
 
@@ -297,7 +313,12 @@ def _sniff_textlike_ctype(body: bytes | None, ctype: str = "") -> str | None:
         return "application/xml"
     if head[:1] in (b"{", b"["):
         try:
-            sample.decode("utf-8")
+            # A multi-byte UTF-8 sequence can straddle byte 4096 when the body
+            # is larger than the sniff window; use an incremental decoder with
+            # final=False for truncated samples so valid JSON isn't rejected.
+            codecs.getincrementaldecoder("utf-8")().decode(
+                sample, final=len(body) <= 4096
+            )
         except UnicodeDecodeError:
             return None
         return "application/json"
@@ -692,15 +713,25 @@ def _assert_peer_allowed(url: str, resp: httpx.Response) -> None:
 
 
 async def _assert_fetched_url_allowed(url: str | None) -> None:
-    """SSRF-check a browser-provider final URL; ignore blank/relative values."""
+    """SSRF-check a browser-provider final URL; ignore blank/path-relative values."""
     if not isinstance(url, str):
         return
     candidate = url.strip()
     if not candidate:
         return
-    parsed = urlparse(candidate)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        raise SSRFError(f"Refusing URL with control characters: {candidate!r}")
+    if candidate.startswith("\\\\"):
+        raise SSRFError(f"Refusing URL with ambiguous authority: {candidate!r}")
+    try:
+        parsed = urlparse(candidate)
+    except ValueError as exc:
+        raise SSRFError(f"Refusing malformed URL {candidate!r}: {exc}") from exc
     if not parsed.scheme:
-        return
+        if not parsed.netloc:
+            return
+        # Protocol-relative URLs (//host/...) have a real network authority.
+        candidate = "https:" + candidate
     await _assert_url_allowed(candidate)
 
 
@@ -954,42 +985,45 @@ def _iter_bounded_bytes_sync(resp: Any, max_bytes: int, error_message: str):
 # Keep this separate from bot-wall detection: it is a browser/network failure,
 # not a response produced by the target site.
 _CHROMIUM_NET_ERROR_CODE_RE = re.compile(r"\bERR_[A-Z0-9_]+\b")
-_CHROMIUM_NET_ERROR_MARKERS = (
+_CHROMIUM_NET_ERROR_STRONG_MARKERS = (
     "chrome-error://chromewebdata/",
     'id="main-frame-error"',
-    'class="error-code"',
     'id="error-information-button"',
 )
+# Chromium's built-in neterror.html is compact; skip scanning large real pages.
+_MAX_CHROMIUM_ERROR_HTML_CHARS = 262144
 
 
 def _chromium_network_error_code(html: str) -> str | None:
     """Return an error code when ``html`` is Chromium's navigation-error page.
 
-    Requiring both an ``ERR_*`` token and either Chromium-specific markup or
-    its standard visible heading avoids rejecting an ordinary page that merely
-    discusses a browser error code.
+    Requires an ``ERR_*`` token plus Chromium-internal error-page markup (not
+    merely visible prose like "This site can't be reached") so troubleshooting
+    articles discussing Chrome errors are never misclassified.
     """
-    if not html:
+    if not html or len(html) > _MAX_CHROMIUM_ERROR_HTML_CHARS:
         return None
     match = _CHROMIUM_NET_ERROR_CODE_RE.search(html)
     if not match:
         return None
     lowered = html.lower()
-    standard_heading = (
-        "this site can't be reached" in lowered
+    if any(marker in lowered for marker in _CHROMIUM_NET_ERROR_STRONG_MARKERS):
+        return match.group(0)
+    if 'class="error-code"' in lowered and (
+        "interstitial-wrapper" in lowered
+        or "this site can't be reached" in lowered
         or "this site can\u2019t be reached" in lowered
         or "this page isn't working" in lowered
         or "this page isn\u2019t working" in lowered
-    )
-    if standard_heading or any(marker in lowered for marker in _CHROMIUM_NET_ERROR_MARKERS):
+    ):
         return match.group(0)
     return None
 
 
 async def _httpx_fetch(
     url: str, timeout: float, user_agent: str, verify_ssl: bool, max_bytes: int = 0
-) -> tuple[int, dict, bytes, str]:
-    """Direct fetch via httpx. Returns (status, headers, body_bytes, content_type).
+) -> tuple[int, dict, bytes, str, str]:
+    """Direct fetch via httpx. Returns (status, headers, body_bytes, content_type, final_url).
 
     Redirects are followed by hand (not httpx's follow_redirects) so each hop's
     target passes the SSRF guard before we connect to it. The caller validates
@@ -1027,23 +1061,23 @@ async def _httpx_fetch(
                 async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
                     chunks.append(chunk)
                 ctype = resp.headers.get("content-type", "")
-                return resp.status_code, dict(resp.headers), b"".join(chunks), ctype
+                return resp.status_code, dict(resp.headers), b"".join(chunks), ctype, current
         raise RuntimeError(f"Exceeded {MAX_REDIRECTS} redirects fetching {url!r}")
 
 
 async def _direct_resource_fetch(
     url: str, timeout: float, user_agent: str, verify_ssl: bool, max_bytes: int = 0,
     sniff_bytes: int = 16384,
-) -> tuple[int, dict, bytes, str, bool]:
+) -> tuple[int, dict, bytes, str, bool, str]:
     """Probe a URL and download it only when it is not an HTML web page.
 
-    Returns ``(status, headers, body, content_type, is_html)``. For a declared
-    HTML response the stream is closed without consuming its body. Missing or
-    generic content types are read only through a small sniff window before HTML
-    is identified; JSON/XML and binary resources continue in the same request.
-    A document-looking URL is always downloaded directly even if a server labels
-    it HTML, so an error page at a .pdf URL can be rejected without feeding it to
-    a browser or Tika.
+    Returns ``(status, headers, body, content_type, is_html, final_url)``. For a
+    declared HTML response the stream is closed without consuming its body.
+    Missing or generic content types are read only through a small sniff window
+    before HTML is identified; JSON/XML and binary resources continue in the
+    same request. A document-looking URL is always downloaded directly even if a
+    server labels it HTML, so an error page at a .pdf URL can be rejected
+    without feeding it to a browser or Tika.
     """
     headers = {
         "User-Agent": user_agent,
@@ -1070,7 +1104,7 @@ async def _direct_resource_fetch(
                 base = ctype.split(";", 1)[0].strip().lower()
                 document_url = _is_tika_document("", current)
                 if not document_url and (base in {"text/html", "application/xhtml+xml"} or "html" in base):
-                    return status, response_headers, b"", ctype, True
+                    return status, response_headers, b"", ctype, True, current
 
                 chunks: list[bytes] = []
                 total = 0
@@ -1086,7 +1120,7 @@ async def _direct_resource_fetch(
                         sample = b"".join(chunks)
                         sniffed = _sniff_textlike_ctype(sample, ctype)
                         if sniffed == "text/html":
-                            return status, response_headers, b"", sniffed, True
+                            return status, response_headers, b"", sniffed, True, current
                         # JSON/XML can now continue in this same response.
                         if sniffed:
                             ctype = sniffed
@@ -1095,11 +1129,27 @@ async def _direct_resource_fetch(
                 if undecided:
                     sniffed = _sniff_textlike_ctype(body, ctype)
                     if sniffed == "text/html":
-                        return status, response_headers, b"", sniffed, True
+                        return status, response_headers, b"", sniffed, True, current
                     if sniffed:
                         ctype = sniffed
-                return status, response_headers, body, ctype, False
+                return status, response_headers, body, ctype, False, current
         raise RuntimeError(f"Exceeded {MAX_REDIRECTS} redirects fetching {url!r}")
+
+
+def _resolved_http_url(candidate: Any, fallback: str) -> str:
+    """Return ``candidate`` when it is an http(s) URL, else ``fallback``."""
+    if not isinstance(candidate, str):
+        return fallback
+    cleaned = candidate.strip()
+    if not cleaned:
+        return fallback
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return fallback
+    if parsed.scheme in ("http", "https") and parsed.hostname:
+        return cleaned
+    return fallback
 
 
 async def _flaresolverr_fetch(
@@ -1108,7 +1158,7 @@ async def _flaresolverr_fetch(
     max_timeout_ms: int,
     http_timeout: float,
     max_bytes: int = 0,
-) -> tuple[int, dict, str]:
+) -> tuple[int, dict, str, str]:
     """Use FlareSolverr to fetch a page without bypassing the download cap."""
     async with _limit("flaresolverr", cfg.max_concurrent_flaresolverr):
         endpoint = flaresolverr_url.rstrip("/") + "/v1"
@@ -1137,6 +1187,7 @@ async def _flaresolverr_fetch(
     sol = data.get("solution") or {}
     final_url = sol.get("url") if isinstance(sol.get("url"), str) else None
     await _assert_fetched_url_allowed(final_url)
+    resolved_url = _resolved_http_url(final_url, url)
     status = int(sol.get("status") or 0)
     hdrs = sol.get("headers") or {}
     body = sol.get("response") or ""
@@ -1153,7 +1204,7 @@ async def _flaresolverr_fetch(
             "FlareSolverr's browser could not load "
             f"{url!r} ({browser_error})."
         )
-    return status, hdrs, body
+    return status, hdrs, body, resolved_url
 
 
 async def _render_with_flaresolverr(url: str) -> dict:
@@ -1167,7 +1218,7 @@ async def _render_with_flaresolverr(url: str) -> dict:
     if not flaresolverr_url:
         raise RuntimeError("FlareSolverr is not configured (WEB_SEARCH_FLARESOLVERR_URL).")
     await _assert_url_allowed(url)
-    fs_status, fs_headers, fs_html = await _flaresolverr_fetch(
+    fs_status, fs_headers, fs_html, resolved_url = await _flaresolverr_fetch(
         url,
         flaresolverr_url=flaresolverr_url,
         max_timeout_ms=cfg.flaresolverr_timeout_ms,
@@ -1175,7 +1226,7 @@ async def _render_with_flaresolverr(url: str) -> dict:
         max_bytes=cfg.max_download_bytes,
     )
     result = {
-        "url": url,
+        "url": resolved_url,
         "status": fs_status,
         "content_type": "text/html",
         "text": fs_html,
@@ -1200,7 +1251,7 @@ async def _firecrawl_fetch(
     timeout_seconds: float,
     max_bytes: int = 0,
     output_format: str = "html",
-) -> tuple[int, str, str, str | None]:
+) -> tuple[int, str, str, str | None, str]:
     """Scrape one URL through Firecrawl's synchronous v2 endpoint.
 
     HTML is the normal browser-page format. ``markdown`` is used only to recover
@@ -1262,11 +1313,18 @@ async def _firecrawl_fetch(
         )
 
     metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-    for key in ("url", "sourceURL", "ogUrl"):
+    # Only validate navigation/fetched URLs reported by Firecrawl, not
+    # page-authored <meta property="og:url"> tags (which often point at
+    # dev/staging hosts on legitimate public sites).
+    for key in ("url", "sourceURL"):
         candidate = metadata.get(key)
         await _assert_fetched_url_allowed(
             candidate if isinstance(candidate, str) else None
         )
+    resolved_url = _resolved_http_url(
+        metadata.get("url"),
+        _resolved_http_url(metadata.get("sourceURL"), url),
+    )
     try:
         status = int(metadata.get("statusCode") or 200)
     except (TypeError, ValueError):
@@ -1282,7 +1340,7 @@ async def _firecrawl_fetch(
         raise BrowserRenderError(
             f"Firecrawl's browser could not load {url!r} ({browser_error})."
         )
-    return status, content_type, content, title
+    return status, content_type, content, title, resolved_url
 
 
 async def _render_with_firecrawl(url: str) -> dict:
@@ -1295,7 +1353,7 @@ async def _render_with_firecrawl(url: str) -> dict:
         )
 
     await _assert_url_allowed(url)
-    status, content_type, html, title = await _firecrawl_fetch(
+    status, content_type, html, title, resolved_url = await _firecrawl_fetch(
         url,
         api_url=api_url,
         api_key=api_key,
@@ -1303,7 +1361,7 @@ async def _render_with_firecrawl(url: str) -> dict:
         max_bytes=cfg.max_download_bytes,
     )
     result = {
-        "url": url,
+        "url": resolved_url,
         "status": status,
         "content_type": content_type,
         "text": html,
@@ -1325,7 +1383,7 @@ async def _render_document_with_firecrawl(url: str) -> dict:
             "Firecrawl is not configured (set WEB_SEARCH_FIRECRAWL_API_KEY)."
         )
     await _assert_url_allowed(url)
-    status, _content_type, text, title = await _firecrawl_fetch(
+    status, _content_type, text, title, resolved_url = await _firecrawl_fetch(
         url,
         api_url=api_url,
         api_key=api_key,
@@ -1336,7 +1394,7 @@ async def _render_document_with_firecrawl(url: str) -> dict:
     if status >= 400:
         raise RuntimeError(f"Firecrawl received HTTP {status} for the document.")
     return {
-        "url": url,
+        "url": resolved_url,
         "status": status,
         "content_type": "text/markdown",
         "text": text,

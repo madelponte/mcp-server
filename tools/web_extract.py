@@ -12,7 +12,7 @@ import re
 import unicodedata
 from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 from markdownify import MarkdownConverter
 
 
@@ -63,7 +63,45 @@ def _extract_jsonld(soup: BeautifulSoup) -> list:
 
 
 _HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+_HEADING_SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
 _SOURCE_ANCHOR_RE = re.compile(r"^[^\s{}#]+$")
+_MAX_JSONLD_DEPTH = 64
+_MAX_JSONLD_NODES = 20000
+_SECTION_NOISE_TAGS = frozenset({"nav", "aside", "form", "button"})
+_FALLBACK_BLOCK_TAGS = frozenset({
+    "div", "section", "article", "main", "header", "footer", "aside", "nav",
+    "table", "tr", "ul", "ol", "dl", "figure", "details", "summary", "address",
+    "hgroup", "p", "li", "pre", "blockquote", "td", "th", "dd", "dt", "figcaption",
+})
+
+
+def _iter_jsonld_dicts(
+    root,
+    *,
+    max_depth: int = _MAX_JSONLD_DEPTH,
+    max_nodes: int = _MAX_JSONLD_NODES,
+):
+    """Yield dict nodes from parsed JSON-LD iteratively with depth/node caps.
+
+    Prevents deeply nested untrusted JSON-LD (e.g. ~1,500 nested arrays) from
+    triggering ``RecursionError``.
+    """
+    stack: list[tuple[object, int]] = [(root, 0)]
+    visited = 0
+    while stack and visited < max_nodes:
+        obj, depth = stack.pop()
+        visited += 1
+        if isinstance(obj, dict):
+            yield obj
+            if depth < max_depth:
+                for value in reversed(list(obj.values())):
+                    if isinstance(value, (dict, list)):
+                        stack.append((value, depth + 1))
+        elif isinstance(obj, list):
+            if depth < max_depth:
+                for item in reversed(obj):
+                    if isinstance(item, (dict, list)):
+                        stack.append((item, depth + 1))
 
 
 def _anchor_slug(value: str) -> str:
@@ -101,19 +139,25 @@ def _is_decorative_heading_permalink(link) -> bool:
 
 
 def _heading_text(heading) -> str:
-    """Visible heading text without decorative permalink glyphs such as ``¶``."""
+    """Visible heading text without comments, script/style/svg, or decorative permalink glyphs."""
     parts = []
     for node in heading.find_all(string=True):
-        link = (
-            node.parent
-            if getattr(node.parent, "name", None) == "a"
-            else node.parent.find_parent("a")
-        )
-        if (
-            link is not None
-            and heading in link.parents
-            and _is_decorative_heading_permalink(link)
-        ):
+        # Skip non-plain NavigableString subclasses (Comment, Doctype,
+        # ProcessingInstruction, Declaration, Script, Stylesheet, etc.).
+        if type(node) is not NavigableString:
+            continue
+        skip = False
+        cur = node.parent
+        while cur is not None and cur is not heading:
+            name = getattr(cur, "name", None)
+            if name in _HEADING_SKIP_TAGS:
+                skip = True
+                break
+            if name == "a" and _is_decorative_heading_permalink(cur):
+                skip = True
+                break
+            cur = cur.parent
+        if skip:
             continue
         value = str(node).strip()
         if value:
@@ -213,27 +257,18 @@ def _toc_from_jsonld(jsonld: list) -> list[str] | None:
     which now consumes the headline instead). The real table of contents for a
     normal page comes from its heading outline (see ``_table_of_contents``)."""
     toc: list[str] = []
-
-    def walk(obj):
-        if isinstance(obj, dict):
-            t = obj.get("@type")
-            if t in ("Recipe", "HowTo") or (isinstance(t, list) and ("Recipe" in t or "HowTo" in t)):
-                steps = obj.get("recipeInstructions") or obj.get("step") or []
-                if isinstance(steps, list):
-                    for s in steps:
-                        if isinstance(s, str):
-                            toc.append(s.strip())
-                        elif isinstance(s, dict):
-                            name = s.get("name") or s.get("text") or ""
-                            if name:
-                                toc.append(str(name).strip())
-            for v in obj.values():
-                walk(v)
-        elif isinstance(obj, list):
-            for v in obj:
-                walk(v)
-
-    walk(jsonld)
+    for obj in _iter_jsonld_dicts(jsonld):
+        t = obj.get("@type")
+        if t in ("Recipe", "HowTo") or (isinstance(t, list) and ("Recipe" in t or "HowTo" in t)):
+            steps = obj.get("recipeInstructions") or obj.get("step") or []
+            if isinstance(steps, list):
+                for s in steps:
+                    if isinstance(s, str):
+                        toc.append(s.strip())
+                    elif isinstance(s, dict):
+                        name = s.get("name") or s.get("text") or ""
+                        if name:
+                            toc.append(str(name).strip())
     return toc or None
 
 
@@ -248,23 +283,14 @@ def _description_from_jsonld(jsonld: list, title: str | None = None) -> str | No
     title restated, not a description)."""
     descriptions: list[str] = []
     headlines: list[str] = []
-
-    def walk(obj):
-        if isinstance(obj, dict):
-            for key in ("description", "abstract"):
-                v = obj.get(key)
-                if isinstance(v, str) and v.strip():
-                    descriptions.append(v.strip())
-            hl = obj.get("headline")
-            if isinstance(hl, str) and hl.strip():
-                headlines.append(hl.strip())
-            for v in obj.values():
-                walk(v)
-        elif isinstance(obj, list):
-            for v in obj:
-                walk(v)
-
-    walk(jsonld)
+    for obj in _iter_jsonld_dicts(jsonld):
+        for key in ("description", "abstract"):
+            v = obj.get(key)
+            if isinstance(v, str) and v.strip():
+                descriptions.append(v.strip())
+        hl = obj.get("headline")
+        if isinstance(hl, str) and hl.strip():
+            headlines.append(hl.strip())
     if descriptions:
         return descriptions[0]
     norm_title = _norm_heading(title) if title else ""
@@ -475,29 +501,21 @@ def _metadata_image_descriptions(
         elif key == "twitter:image:alt" and current.get("twitter"):
             descriptions[current["twitter"]] = value
 
-    def walk(obj):
-        if isinstance(obj, dict):
-            kind = obj.get("@type")
-            kinds = kind if isinstance(kind, list) else [kind]
-            if "ImageObject" in kinds:
-                raw_url = obj.get("contentUrl") or obj.get("url")
-                if isinstance(raw_url, str) and raw_url.strip():
-                    image_url = urljoin(base_url, raw_url.strip())
-                    prominent_urls.add(image_url)
-                    desc = None
-                    for field in ("caption", "description", "name"):
-                        desc = _clean_image_description(obj.get(field))
-                        if desc:
-                            break
+    for obj in _iter_jsonld_dicts(_extract_jsonld(soup)):
+        kind = obj.get("@type")
+        kinds = kind if isinstance(kind, list) else [kind]
+        if "ImageObject" in kinds:
+            raw_url = obj.get("contentUrl") or obj.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                image_url = urljoin(base_url, raw_url.strip())
+                prominent_urls.add(image_url)
+                desc = None
+                for field in ("caption", "description", "name"):
+                    desc = _clean_image_description(obj.get(field))
                     if desc:
-                        descriptions[image_url] = desc
-            for child in obj.values():
-                walk(child)
-        elif isinstance(obj, list):
-            for child in obj:
-                walk(child)
-
-    walk(_extract_jsonld(soup))
+                        break
+                if desc:
+                    descriptions[image_url] = desc
     return descriptions, prominent_urls
 
 
@@ -506,10 +524,46 @@ def _image_dimension(value) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _section_image_candidates(matched) -> list:
+def _section_scope_root(soup: BeautifulSoup, matched):
+    """Return the main container enclosing ``matched`` so section walks don't leak into chrome."""
+    return (
+        matched.find_parent("article")
+        or matched.find_parent("main")
+        or soup.body
+        or soup
+    )
+
+
+def _in_scope(node, scope, soup: BeautifulSoup) -> bool:
+    return scope is soup or node is scope or scope in node.parents
+
+
+def _is_section_noise(node, matched) -> bool:
+    """True when ``node`` sits inside chrome (nav/aside/footer/...) that ``matched`` is not inside."""
+    matched_parents = set(matched.parents)
+    cur = node
+    while cur is not None:
+        name = getattr(cur, "name", None)
+        if name in _SECTION_NOISE_TAGS and cur not in matched_parents:
+            return True
+        if (
+            name in ("header", "footer")
+            and cur not in matched_parents
+            and cur.find_parent(["article", "main"]) is None
+        ):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _section_image_candidates(matched, soup: BeautifulSoup | None = None) -> list:
     matched_level = int(matched.name[1])
+    root_doc = soup or matched.find_parent("[document]")
+    scope = _section_scope_root(root_doc, matched) if root_doc is not None else None
     images = []
     for element in matched.find_all_next():
+        if scope is not None and not _in_scope(element, scope, root_doc):
+            break
         if element.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             try:
                 if int(element.name[1]) <= matched_level:
@@ -538,7 +592,10 @@ def _prominent_image_records(
     consumed_figures: set[int] = set()
 
     for img in images:
-        if img.find_parent(["nav", "aside", "form", "button"]):
+        if img.find_parent([
+            "nav", "aside", "form", "button",
+            "noscript", "template", "script", "style", "svg",
+        ]):
             continue
         chrome = img.find_parent(["header", "footer"])
         if chrome is not None and img.find_parent(["article", "main"]) is None:
@@ -801,14 +858,11 @@ def _markdown_from_soup(
     root = soup.find("article") or soup.find("main") or soup.body or soup
     _replace_prominent_images(soup, root, base_url, max_images)
     _annotate_heading_anchors(soup, root, base_url)
-    for t in soup(["script", "style", "noscript", "template", "iframe", "svg",
-                   "nav", "aside", "form", "button"]):
+    for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
         t.decompose()
-    # Site-chrome headers/footers are noise, but a header *inside* the article
-    # carries its headline — drop only the ones outside any article/main.
-    for t in soup(["header", "footer"]):
-        if t.find_parent(["article", "main"]) is None:
-            t.decompose()
+    # Resolve links (including citations pointing to footnotes inside <aside>
+    # or site <footer>) BEFORE decomposing page chrome so footnote targets and
+    # their external links are still intact.
     id_map = None
     for a in root.find_all("a", href=True):
         href = a["href"].strip()
@@ -830,6 +884,14 @@ def _markdown_from_soup(
             a.unwrap()  # keep the text, drop the unfollowable link
         else:
             a["href"] = urljoin(base_url, href)
+
+    for t in soup(["nav", "aside", "form", "button"]):
+        t.decompose()
+    # Site-chrome headers/footers are noise, but a header *inside* the article
+    # carries its headline — drop only the ones outside any article/main.
+    for t in soup(["header", "footer"]):
+        if t.find_parent(["article", "main"]) is None:
+            t.decompose()
 
     md = MarkdownConverter(
         heading_style="atx",
@@ -907,7 +969,13 @@ def _section_outline(
     if anchor_records is not None:
         first.update(anchor_records[id(matched)])
     outline = [first]
+    root_doc = matched.find_parent("[document]")
+    scope = _section_scope_root(root_doc, matched) if root_doc is not None else None
     for el in matched.find_all_next():
+        if scope is not None and not _in_scope(el, scope, root_doc):
+            break
+        if _is_section_noise(el, matched):
+            continue
         if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             try:
                 lvl = int(el.name[1])
@@ -946,13 +1014,13 @@ def _find_section(
 
     anchor_records = _heading_anchor_records(soup, base_url)
     matched_record = anchor_records[id(matched)]
-    root = soup.find("article") or soup.find("main") or soup.body or soup
+    scope = _section_scope_root(soup, matched)
     _replace_prominent_images(
         soup,
-        root,
+        scope,
         base_url,
         max_images,
-        candidates=_section_image_candidates(matched),
+        candidates=_section_image_candidates(matched, soup),
     )
     for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
         t.decompose()
@@ -980,6 +1048,10 @@ def _find_section(
     next_heading_anchor: str | None = None
 
     for el in matched.find_all_next():
+        if not _in_scope(el, scope, soup):
+            break
+        if _is_section_noise(el, matched):
+            continue
         if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             try:
                 lvl = int(el.name[1])
@@ -1012,22 +1084,61 @@ def _find_section(
                 pieces.append(txt)
 
     if not pieces:
+        # Fallback for <div>/<span>-based sections with no semantic text blocks:
+        # stream plain text nodes in document order, flushing on block-container
+        # boundaries so nested <div> wrappers never duplicate text and work in O(N).
         collected: list[str] = []
-        for el in matched.find_all_next(string=False):
-            if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
-                try:
-                    lvl = int(el.name[1])
-                except ValueError:
-                    lvl = 99
-                if lvl <= matched_level:
-                    if next_heading_text is None:
-                        record = anchor_records.get(id(el))
-                        next_heading_text = record["text"] if record else _heading_text(el)
-                        next_heading_anchor = record["anchor"] if record else None
+        buf: list[str] = []
+        last_block = None
+
+        def _flush() -> None:
+            if not buf:
+                return
+            joined = " ".join(" ".join(buf).split())
+            buf.clear()
+            if joined:
+                collected.append(joined)
+
+        for node in matched.next_elements:
+            if matched in node.parents:
+                continue
+            if isinstance(node, Tag):
+                if not _in_scope(node, scope, soup):
                     break
-            txt = el.get_text(" ", strip=True) if hasattr(el, "get_text") else ""
-            if txt and txt not in collected:
-                collected.append(txt)
+                if _is_section_noise(node, matched):
+                    continue
+                if node.name in _HEADING_TAGS:
+                    try:
+                        lvl = int(node.name[1])
+                    except ValueError:
+                        lvl = 99
+                    if lvl <= matched_level:
+                        if next_heading_text is None:
+                            record = anchor_records.get(id(node))
+                            next_heading_text = (
+                                record["text"] if record else _heading_text(node)
+                            )
+                            next_heading_anchor = record["anchor"] if record else None
+                        break
+                if node.name in _FALLBACK_BLOCK_TAGS or node.name == "br":
+                    _flush()
+            elif type(node) is NavigableString:
+                parent = node.parent
+                if parent is None or not _in_scope(parent, scope, soup):
+                    break
+                if _is_section_noise(parent, matched):
+                    continue
+                block = (
+                    parent
+                    if getattr(parent, "name", None) in _FALLBACK_BLOCK_TAGS
+                    else parent.find_parent(_FALLBACK_BLOCK_TAGS)
+                )
+                if block is not last_block:
+                    _flush()
+                    last_block = block
+                if str(node).strip():
+                    buf.append(str(node))
+        _flush()
         body_text = "\n\n".join(collected)
     else:
         body_text = "\n\n".join(pieces)

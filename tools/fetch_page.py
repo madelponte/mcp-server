@@ -37,7 +37,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from pydantic import Field
 
-from config import web_search_settings as cfg, server_settings
+from config import web_search_settings as cfg, server_settings, youtube_settings
 from .output_schemas import FETCH_PAGE_OUTPUT_SCHEMA
 from .serialize import to_json, log_call, debug_enabled, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
@@ -157,6 +157,13 @@ _NARROW_HINT = (
     "keyword/phrase or regex — returns only the matching passages) or `section=` "
     "(a heading — returns only that section)."
 )
+_QUERY_NARROW_HINT = (
+    " To jump straight to the relevant part instead, retry with `query=` (a "
+    "keyword/phrase or regex — returns only the matching passages)."
+)
+_SECTION_NARROW_HINT = (
+    " To narrow the scope to one heading instead, retry with `section=`."
+)
 _CITATION_ANCHOR_RE = re.compile(r"\{#([^{}\s]+)\}")
 
 
@@ -165,8 +172,21 @@ def _join_note(existing: str | None, extra: str) -> str:
     return f"{existing} {extra}" if existing else extra
 
 
+def _youtube_page_limit() -> int:
+    """Effective character cap for YouTube transcripts (honors both settings)."""
+    caps = [c for c in (cfg.max_page_chars, youtube_settings.max_characters) if c > 0]
+    return min(caps) if caps else 0
+
+
 def _set_content(
-    payload: dict, content: str, *, hint: bool = True, offset: int = 0
+    payload: dict,
+    content: str,
+    *,
+    hint: bool = True,
+    suggest_query: bool | None = None,
+    suggest_section: bool | None = None,
+    offset: int = 0,
+    max_chars: int | None = None,
 ) -> None:
     """Slice `content` from `offset`, trim to the page-size cap, store on `payload`.
 
@@ -176,9 +196,9 @@ def _set_content(
     here. When trimming actually dropped text, set ``payload["truncated"] = True``,
     ``payload["next_offset"]`` to where the next chunk begins, and
     ``payload["content_length"]`` to the full content's size in characters; also fold
-    the offset hint into ``payload["note"]``. When `hint`, additionally add the
-    `query=`/`section=` narrowing hint — those can't narrow some formats (e.g.
-    JSON), so `hint` is False there, but `offset=` still works.
+    the offset hint into ``payload["note"]``. When `hint` (or explicit
+    `suggest_query`/`suggest_section`) is set, additionally add the applicable
+    narrowing hints without suggesting parameters that are unsupported or already set.
     """
     total = len(content)
     start = offset if offset > 0 else 0
@@ -192,8 +212,9 @@ def _set_content(
         )
         return
 
+    limit = cfg.max_page_chars if max_chars is None else max_chars
     body = content[start:] if start else content
-    trimmed, truncated = _trim_flagged(body, cfg.max_page_chars)
+    trimmed, truncated = _trim_flagged(body, limit)
     payload["content"] = trimmed
     if start:
         payload["offset"] = start
@@ -202,11 +223,17 @@ def _set_content(
             payload["continuation_anchor"] = anchors[-1].group(1)
     if truncated:
         payload["truncated"] = True
-        payload["next_offset"] = start + cfg.max_page_chars
+        payload["next_offset"] = start + limit
         payload["content_length"] = total
         payload["note"] = _join_note(payload.get("note"), _OFFSET_HINT)
-        if hint:
+        want_query = hint if suggest_query is None else suggest_query
+        want_section = hint if suggest_section is None else suggest_section
+        if want_query and want_section:
             payload["note"] = payload["note"] + _NARROW_HINT
+        elif want_query:
+            payload["note"] = payload["note"] + _QUERY_NARROW_HINT
+        elif want_section:
+            payload["note"] = payload["note"] + _SECTION_NARROW_HINT
 
 
 # ---------------------------------------------------------------------------
@@ -797,6 +824,7 @@ async def _fetch_one(
             **_provenance(url, url, 200, None, None),
             "format": "youtube_transcript",
         }
+        yt_limit = _youtube_page_limit()
         if query:
             # Keep the metadata header (video id/language/source) for context
             # and filter only the transcript body that follows the "---" rule.
@@ -812,14 +840,14 @@ async def _fetch_one(
             )
             filtered = f"{header}{sep}{qres.pop('content')}" if sep else qres.pop("content")
             payload.update(qres)
-            _set_content(payload, filtered, offset=offset, hint=False)
+            _set_content(payload, filtered, offset=offset, hint=False, max_chars=yt_limit)
         else:
-            _set_content(payload, transcript, offset=offset, hint=False)
-        if payload.get("truncated"):
-            payload["note"] = _join_note(
-                payload.get("note"),
-                "To jump straight to relevant transcript lines instead, retry with `query=`.",
-            )
+            _set_content(payload, transcript, offset=offset, hint=False, max_chars=yt_limit)
+            if payload.get("truncated"):
+                payload["note"] = _join_note(
+                    payload.get("note"),
+                    "To jump straight to relevant transcript lines instead, retry with `query=`.",
+                )
         return payload
 
     mode = (mode or "text").lower().strip()
@@ -906,6 +934,10 @@ async def _fetch_one(
     if fetched is None:  # Defensive invariant for type checkers and future edits.
         raise ToolError(f"Fetch failed for {fetch_url}: no acquisition result")
 
+    resolved_url = fetched.get("url")
+    if isinstance(resolved_url, str) and resolved_url.strip():
+        fetch_url = resolved_url.strip()
+
     status = fetched["status"]
     ctype = (fetched.get("content_type") or "").lower()
     via = fetched.get("via")
@@ -983,9 +1015,15 @@ async def _fetch_one(
                 include_match_toc=include_match_toc,
             )
             doc_payload.update(qres)
-            _set_content(doc_payload, qres["content"], offset=offset)
+            _set_content(doc_payload, qres["content"], offset=offset, hint=False)
         else:
-            _set_content(doc_payload, extracted, offset=offset)
+            _set_content(
+                doc_payload,
+                extracted,
+                offset=offset,
+                suggest_query=True,
+                suggest_section=False,
+            )
         return doc_payload
 
     # A direct image has no surrounding HTML from which to obtain alt text or a
@@ -1186,7 +1224,13 @@ async def _fetch_one(
                 f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
                 f"{section_data['text']}"
             ).strip()
-        _set_content(section_payload, section_body, offset=offset)
+        _set_content(
+            section_payload,
+            section_body,
+            offset=offset,
+            suggest_query=not query,
+            suggest_section=False,
+        )
         return section_payload
 
     # An undetected/bypassed block can't reach here: a detected wall on the
@@ -1214,7 +1258,13 @@ async def _fetch_one(
         if soup_title:
             content = f"{soup_title}\n\n{content}"
         text_payload.update(qres)
-        _set_content(text_payload, content, offset=offset)
+        _set_content(
+            text_payload,
+            content,
+            offset=offset,
+            suggest_query=False,
+            suggest_section=True,
+        )
     else:
         if soup_title:
             plain = f"{soup_title}\n\n{plain}"

@@ -9,9 +9,11 @@ short-lived host circuit breaker.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections import defaultdict
+from typing import Any
 from urllib.parse import urlparse
 
 from config import web_search_settings as cfg
@@ -184,23 +186,49 @@ def _counts_toward_circuit(assessment: PageAssessment) -> bool:
     return False
 
 
+def _unpack_direct_probe(result: tuple, default_url: str) -> tuple[int, dict, bytes, str, bool, str]:
+    """Accept 6-tuple (with final URL) or 5-tuple (legacy stubs)."""
+    if len(result) == 6:
+        status, headers, body, ctype, is_html, final_url = result
+        return status, headers, body, ctype, is_html, final_url or default_url
+    status, headers, body, ctype, is_html = result
+    return status, headers, body, ctype, is_html, default_url
+
+
+def _unpack_httpx_fetch(result: tuple, default_url: str) -> tuple[int, dict, bytes, str, str]:
+    """Accept 5-tuple (with final URL) or 4-tuple (legacy stubs)."""
+    if len(result) == 5:
+        status, headers, body, ctype, final_url = result
+        return status, headers, body, ctype, final_url or default_url
+    status, headers, body, ctype = result
+    return status, headers, body, ctype, default_url
+
+
 async def _assess(
     fetched: dict,
     url: str,
     *,
     probe_status: int | None = None,
 ) -> PageAssessment:
-    if probe_status is None:
-        assessment = await assess_page(
-            url, fetched.get("status"), fetched.get("text") or ""
+    kwargs: dict[str, Any] = {}
+    if probe_status is not None:
+        kwargs["probe_status"] = probe_status
+    content_type = fetched.get("content_type")
+    if content_type:
+        kwargs["content_type"] = content_type
+    title = fetched.get("title")
+    if isinstance(title, str) and title.strip():
+        kwargs["title"] = title.strip()
+    if kwargs:
+        params = inspect.signature(assess_page).parameters
+        has_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
-    else:
-        assessment = await assess_page(
-            url,
-            fetched.get("status"),
-            fetched.get("text") or "",
-            probe_status=probe_status,
-        )
+        if not has_varkw:
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+    assessment = await assess_page(
+        url, fetched.get("status"), fetched.get("text") or "", **kwargs
+    )
     fetched["assessment"] = {
         "verdict": assessment.verdict.value,
         "confidence": assessment.confidence,
@@ -231,20 +259,31 @@ async def _firecrawl(
         return None, "Firecrawl is not configured"
     try:
         fetched = await _render_with_firecrawl(url)
-        assessment = await _assess(fetched, url, probe_status=probe_status)
+        assessment = await _assess(
+            fetched, fetched.get("url") or url, probe_status=probe_status
+        )
         if _accepted(assessment):
             _cache_page(url, fetched)
             return fetched, None
         return None, f"Firecrawl page was {assessment.verdict.value} ({assessment.reason})"
+    except (SSRFError, DownloadTooLargeError):
+        raise
     except Exception as exc:
         return None, _error_detail(exc)
 
 
-async def _firecrawl_document(url: str) -> tuple[dict | None, str | None]:
+async def _firecrawl_document(
+    url: str,
+    *,
+    cache_url: str | None = None,
+    probe_status: int | None = None,
+) -> tuple[dict | None, str | None]:
     if not cfg.firecrawl_api_key.strip():
         return None, "Firecrawl is not configured"
     try:
         fetched = await _render_document_with_firecrawl(url)
+    except (SSRFError, DownloadTooLargeError):
+        raise
     except RuntimeError as exc:
         # Distinguish Firecrawl API errors from HTTP errors
         exc_str = str(exc)
@@ -256,21 +295,33 @@ async def _firecrawl_document(url: str) -> tuple[dict | None, str | None]:
             return None, f"Firecrawl document recovery failed: {exc_str}"
     except Exception as exc:
         return None, f"Firecrawl document recovery failed: {type(exc).__name__} ({_error_detail(exc)})"
-    assessment = await _assess(fetched, url)
+    assessment = await _assess(
+        fetched, fetched.get("url") or url, probe_status=probe_status
+    )
     if not _accepted(assessment):
         return None, (
             "Firecrawl document recovery was "
             f"{assessment.verdict.value} ({assessment.reason})"
         )
-    _cache_page(url, fetched)
+    _cache_page(cache_url or url, fetched)
     return fetched, None
 
 
 async def _delayed_firecrawl(
     url: str,
     probe_status: int | None = None,
+    *,
+    start_now: asyncio.Event | None = None,
 ) -> tuple[dict | None, str | None]:
-    await asyncio.sleep(max(0.0, cfg.firecrawl_hedge_delay_seconds))
+    delay = max(0.0, cfg.firecrawl_hedge_delay_seconds)
+    if delay > 0:
+        if start_now is None:
+            await asyncio.sleep(delay)
+        else:
+            try:
+                await asyncio.wait_for(start_now.wait(), timeout=delay)
+            except TimeoutError:
+                pass
     return await _firecrawl(url, probe_status=probe_status)
 
 
@@ -287,7 +338,9 @@ async def _browser(
             )
         else:
             rendered = await _render_with_flaresolverr(url)
-        assessment = await _assess(rendered, url, probe_status=probe_status)
+        assessment = await _assess(
+            rendered, rendered.get("url") or url, probe_status=probe_status
+        )
         if _accepted(assessment):
             _record_browser_success(url)
             _cache_page(url, rendered)
@@ -309,12 +362,20 @@ async def _browser(
 
 
 async def _cancel(task: asyncio.Task | None) -> None:
-    if task is None or task.done():
+    if task is None:
+        return
+    if task.done():
+        if not task.cancelled():
+            # Retrieve any unhandled exception on the losing task so asyncio
+            # does not log "Task exception was never retrieved".
+            task.exception()
         return
     task.cancel()
     try:
         await task
     except asyncio.CancelledError:
+        pass
+    except Exception:
         pass
 
 
@@ -322,15 +383,18 @@ async def _hedged_browser_fetch(
     url: str,
     probe_status: int | None = None,
 ) -> dict:
+    start_hedge = asyncio.Event()
     browser_task = asyncio.create_task(_browser(url, probe_status))
-    hedge_task = asyncio.create_task(_delayed_firecrawl(url, probe_status))
+    hedge_task = asyncio.create_task(
+        _delayed_firecrawl(url, probe_status, start_now=start_hedge)
+    )
     try:
         done, _pending = await asyncio.wait(
             {browser_task, hedge_task}, return_when=asyncio.FIRST_COMPLETED
         )
 
         # Use the first acceptable provider, not merely the first provider to
-        # finish. If one fails quickly, leave the other running.
+        # finish. If one fails quickly, wake/leave the other running immediately.
         if hedge_task in done:
             recovered, firecrawl_error = await hedge_task
             if recovered is not None:
@@ -342,13 +406,17 @@ async def _hedged_browser_fetch(
             rendered, browser_error = await browser_task
             if rendered is not None:
                 return rendered
+            # Browser failed before the hedge timer expired; trigger Firecrawl now.
+            start_hedge.set()
             recovered, firecrawl_error = await hedge_task
             if recovered is not None:
                 return recovered
         raise PageAcquisitionError(f"{browser_error}; {firecrawl_error}")
     finally:
-        await _cancel(browser_task)
-        await _cancel(hedge_task)
+        try:
+            await _cancel(browser_task)
+        finally:
+            await _cancel(hedge_task)
 
 
 def _direct_result(url: str, status: int, body: bytes, ctype: str) -> dict:
@@ -417,17 +485,21 @@ async def _acquire_page(url: str) -> dict:
     await _assert_url_allowed(url)
     direct_only = _known_direct_url(url)
     probe_error: str | None = None
+    probe_url = url
     try:
-        status, _headers, body, ctype, is_html = await _direct_resource_fetch(
-            url,
-            timeout=(
-                cfg.http_timeout_seconds
-                if direct_only
-                else cfg.direct_probe_timeout_seconds
+        status, _headers, body, ctype, is_html, probe_url = _unpack_direct_probe(
+            await _direct_resource_fetch(
+                url,
+                timeout=(
+                    cfg.http_timeout_seconds
+                    if direct_only
+                    else cfg.direct_probe_timeout_seconds
+                ),
+                user_agent=cfg.user_agent,
+                verify_ssl=cfg.verify_ssl,
+                max_bytes=cfg.max_download_bytes,
             ),
-            user_agent=cfg.user_agent,
-            verify_ssl=cfg.verify_ssl,
-            max_bytes=cfg.max_download_bytes,
+            url,
         )
     except (SSRFError, DownloadTooLargeError):
         raise
@@ -450,13 +522,15 @@ async def _acquire_page(url: str) -> dict:
         # fetch_page's normal HTTP-error invariant will surface it as an error.
         # In particular, do not let FlareSolverr/Firecrawl turn a branded error
         # page into a successful-looking 200 artifact.
-        return _direct_result(url, status, body, ctype)
+        return _direct_result(probe_url, status, body, ctype)
 
     renderer_probe_status = status if status >= 400 else None
 
     if is_html and direct_only:
-        if _is_tika_document("", url):
-            recovered, document_error = await _firecrawl_document(url)
+        if _is_tika_document("", probe_url):
+            recovered, document_error = await _firecrawl_document(
+                probe_url, cache_url=url, probe_status=renderer_probe_status
+            )
             if recovered is not None:
                 return recovered
             raise PageAcquisitionError(
@@ -466,9 +540,13 @@ async def _acquire_page(url: str) -> dict:
         raise UnexpectedResourceHTMLError(status)
 
     if not is_html:
-        fetched = _direct_result(url, status, body, ctype)
+        fetched = _direct_result(probe_url, status, body, ctype)
         if fetched["resource_kind"] == "html_at_document_url":
-            recovered, document_error = await _firecrawl_document(url)
+            if status in _AUTHORITATIVE_HTML_ERROR_STATUSES:
+                return fetched
+            recovered, document_error = await _firecrawl_document(
+                probe_url, cache_url=url, probe_status=renderer_probe_status
+            )
             if recovered is not None:
                 return recovered
             raise PageAcquisitionError(
@@ -485,9 +563,12 @@ async def _acquire_page(url: str) -> dict:
         from .web_fetch import _httpx_fetch
 
         try:
-            status, _headers, body, ctype = await _httpx_fetch(
-                url, cfg.http_timeout_seconds, cfg.user_agent, cfg.verify_ssl,
-                cfg.max_download_bytes,
+            status, _headers, body, ctype, final_url = _unpack_httpx_fetch(
+                await _httpx_fetch(
+                    url, cfg.http_timeout_seconds, cfg.user_agent, cfg.verify_ssl,
+                    cfg.max_download_bytes,
+                ),
+                probe_url,
             )
         except (SSRFError, DownloadTooLargeError):
             raise
@@ -501,9 +582,9 @@ async def _acquire_page(url: str) -> dict:
             raise PageAcquisitionError(
                 f"Direct HTML fetch failed: {direct_error}; {firecrawl_error}"
             ) from exc
-        fetched = _direct_result(url, status, body, ctype)
+        fetched = _direct_result(final_url, status, body, ctype)
         assessment = await _assess(
-            fetched, url, probe_status=renderer_probe_status
+            fetched, final_url, probe_status=renderer_probe_status
         )
         if _accepted(assessment):
             _cache_page(url, fetched)

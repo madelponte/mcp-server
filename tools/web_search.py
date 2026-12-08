@@ -290,8 +290,13 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
             if left <= 0
         ]
         # Every exhausted quota must reset before another request can succeed.
-        # Without exhaustion information, retain the shortest-window fallback.
-        hints.append(max(exhausted_resets) if exhausted_resets else min(resets))
+        # On HTTP 429 without exhaustion information, fall back to the shortest
+        # window; on 502/503/504 with quota remaining, ignore X-RateLimit-Reset
+        # so transient gateway errors retry on normal backoff.
+        if exhausted_resets:
+            hints.append(max(exhausted_resets))
+        elif response.status_code == 429:
+            hints.append(min(resets))
 
     return max(hints) if hints else None
 

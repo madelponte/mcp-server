@@ -806,3 +806,111 @@ def test_get_company_data_skips_beyond_max_symbols(monkeypatch, tool_fns):
     # MSFT skipped past the per-call limit.
     assert any("Skipped" in r.get("error", "") for r in out["results"])
     assert "note" in out
+
+
+def test_metric_matches_rejects_empty_and_inverted_substrings():
+    """#25: Empty label never matches, and shorter unrelated labels don't match longer targets."""
+    assert stock._metric_matches("", stock._metric_targets("ebitda")) is False
+    assert stock._metric_matches("---", stock._metric_targets("revenue")) is False
+    assert stock._metric_matches("EBIT", stock._metric_targets("ebitda")) is False
+    assert stock._metric_matches("Cash", stock._metric_targets("free_cash_flow")) is False
+    assert stock._metric_matches("EBITDA", stock._metric_targets("ebitda")) is True
+    assert stock._metric_matches("Total Revenue", stock._metric_targets("revenue")) is True
+    assert stock._metric_matches("Cost Of Revenue", stock._metric_targets("revenue")) is False
+
+
+def test_yfinance_profile_preserves_sub_one_percent_dividend_yield(monkeypatch):
+    """#25: Current yfinance already returns dividendYield as a percentage; don't multiply by 100."""
+    class _Ticker:
+        info = {
+            "longName": "Apple Inc.",
+            "symbol": "AAPL",
+            "dividendYield": 0.42,
+            "profitMargins": 0.25,
+        }
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", lambda s: _Ticker())
+    out = stock._yfinance_profile("AAPL")
+    assert out["key_metrics"]["dividend_yield_percent"] == 0.42
+    assert out["key_metrics"]["profit_margin_percent"] == 25.0
+
+
+def test_yfinance_insiders_and_ownership_tolerate_nat_and_nan(monkeypatch):
+    """#25: pd.NaT dates and float('nan') Text/Transaction must not crash or mask fallback text."""
+    import pandas as pd
+
+    class _Ticker:
+        insider_transactions = pd.DataFrame([
+            {
+                "Start Date": pd.NaT,
+                "Text": float("nan"),
+                "Transaction": "Sale at price 150",
+                "Insider": "Alice",
+                "Position": float("nan"),
+                "Shares": 100,
+                "Value": 15000.0,
+            }
+        ])
+        major_holders = None
+        institutional_holders = pd.DataFrame([
+            {
+                "Holder": "Vanguard",
+                "Shares": 1000,
+                "Date Reported": pd.NaT,
+                "pctHeld": 0.08,
+                "Value": 100000.0,
+            }
+        ])
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", lambda s: _Ticker())
+    insiders = stock._yfinance_insider_transactions("AAPL", weeks=12)
+    assert insiders is not None
+    tx = insiders["transactions"][0]
+    assert tx["transaction_date"] is None
+    assert tx["direction"] == "sell"
+    assert tx["transaction_type"] == "Sale at price 150"
+    assert tx["position"] is None
+
+    own = stock._yfinance_ownership("AAPL", max_holders=5)
+    assert own["institutional_holders"][0]["date_reported"] is None
+
+
+def test_fmp_earnings_uses_abs_estimate_for_negative_eps(monkeypatch):
+    """#25: Beating a negative EPS estimate produces a positive surprise_percent."""
+    monkeypatch.setattr(
+        stock,
+        "_fmp_get",
+        lambda path, params: [
+            {"date": "2026-01-31", "epsActual": -0.5, "epsEstimated": -1.0}
+        ],
+    )
+    out = stock._fmp_earnings("LOSS", limit=4)
+    row = out["earnings"][0]
+    assert row["surprise"] == 0.5
+    assert row["surprise_percent"] == 50.0
+
+
+def test_finnhub_search_promotes_exact_symbol_before_slicing(monkeypatch):
+    """#25: Exact ticker match past index `limit` must be promoted before slicing."""
+    monkeypatch.setattr(stock, "_finnhub_require_key", lambda: "tok")
+    raw = [{"symbol": f"F.{i}", "description": f"Foreign {i}", "type": "ETP"} for i in range(12)]
+    raw.append({"symbol": "F", "description": "FORD MOTOR CO", "type": "Common Stock"})
+    monkeypatch.setattr(stock, "_http_get_json", lambda url, params: {"result": raw})
+    out = stock._finnhub_search("F", limit=5)
+    assert len(out) == 5
+    assert out[0]["symbol"] == "F"
+
+
+def test_get_company_data_propagates_cancelled_error(monkeypatch, tool_fns):
+    """#25: Batch asyncio.gather must re-raise asyncio.CancelledError rather than swallowing it."""
+    import asyncio
+
+    async def cancel_fetch(raw_query, *args):
+        if raw_query == "MSFT":
+            raise asyncio.CancelledError()
+        return {"symbol": raw_query, "sections": ["quote"], "data": {"quote": {}}}
+
+    monkeypatch.setattr(stock, "_fetch_company", cancel_fetch)
+    fn = tool_fns["get_company_data"]
+    with pytest.raises(asyncio.CancelledError):
+        run(fn(symbol=["AAPL", "MSFT"], sections=["quote"]))

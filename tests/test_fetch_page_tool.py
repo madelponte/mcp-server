@@ -40,6 +40,7 @@ def disable_fallbacks_and_truncation(monkeypatch):
     monkeypatch.setattr(fp.cfg, "reddit_archive_api_url", "")
     monkeypatch.setattr(rd, "_reddit_rss_retired_until", 0.0)
     monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(0, 8))
+    monkeypatch.setattr(rd, "_reddit_oauth_cache", rd.TTLCache(0, 8))
     monkeypatch.setattr(rd, "_ARCHIVE_TIMEOUT_RETRY_SECONDS", 0)
 
 
@@ -65,9 +66,9 @@ def inline_fetch_page_thread_offloads(monkeypatch):
 
 
 def _fetched(text=None, *, status=200, content_type="text/html",
-             body=None, via="direct", blocked=False):
+             body=None, via="direct", blocked=False, url=None):
     return {
-        "url": "https://example.com",
+        "url": url,
         "status": status,
         "content_type": content_type,
         "text": text,
@@ -79,7 +80,10 @@ def _fetched(text=None, *, status=200, content_type="text/html",
 
 def _patch_fetch(monkeypatch, result):
     async def fake_fetch(url):
-        return result if not callable(result) else result(url)
+        out = result if not callable(result) else result(url)
+        if isinstance(out, dict) and out.get("url") is None:
+            return {**out, "url": url}
+        return out
 
     monkeypatch.setattr(fp, "_acquire_page", fake_fetch)
 
@@ -1816,3 +1820,139 @@ def test_reddit_archive_follows_same_host_redirect_and_blocks_cross_host(monkeyp
 
     with pytest.raises(RuntimeError, match="unexpected host"):
         run(rd._reddit_archive_get_once("/posts/search", {"ids": "evil"}))
+
+
+def test_reddit_oauth_listing_is_compacted_and_cached_across_offsets(monkeypatch, tool_fns):
+    """#28: OAuth listings support query= and reuse cache when paging with offset=."""
+    monkeypatch.setattr(rd.cfg, "reddit_client_id", "cid")
+    monkeypatch.setattr(rd.cfg, "reddit_client_secret", "csec")
+    monkeypatch.setattr(rd.cfg, "reddit_user_agent", "ua/1.0")
+    monkeypatch.setattr(rd, "_reddit_oauth_cache", rd.TTLCache(300, 8))
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 80)
+
+    calls = 0
+
+    async def fake_oauth(url):
+        nonlocal calls
+        calls += 1
+        listing = {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "p1",
+                            "title": "AsyncIO deep dive",
+                            "author": "alice",
+                            "subreddit": "Python",
+                            "score": 100,
+                            "permalink": "/r/Python/comments/p1/asyncio/",
+                            "selftext": "Event loop internals and structured concurrency.",
+                        },
+                    }
+                ]
+            },
+        }
+        return {
+            "url": "https://oauth.reddit.com/r/Python/hot",
+            "status": 200,
+            "content_type": "application/json",
+            "text": json.dumps(listing),
+            "bytes": None,
+            "via": "reddit_oauth",
+            "blocked_detected": False,
+        }
+
+    monkeypatch.setattr(rd, "_fetch_reddit_oauth", fake_oauth)
+    page1 = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/Python/")))
+    assert page1["truncated"] is True
+    page2 = json.loads(
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.reddit.com/r/Python/",
+                offset=page1["next_offset"],
+            )
+        )
+    )
+    assert calls == 1  # second page served from OAuth cache
+    assert page2["offset"] == page1["next_offset"]
+
+    # Query matching works on compacted OAuth listings too.
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 10000)
+    q = json.loads(
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.reddit.com/r/Python/",
+                query="concurrency",
+            )
+        )
+    )
+    assert q["match_count"] == 1
+    assert calls == 1
+
+
+def test_youtube_max_characters_does_not_block_query_and_sets_truncated(monkeypatch, tool_fns):
+    """#28: youtube.max_characters truncates via _set_content AFTER query= filtering."""
+    monkeypatch.setattr(fp.youtube_settings, "max_characters", 40)
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 100000)
+
+    async def fake_transcript(url, force_timestamps=False):
+        return (
+            "Transcript for YouTube video abc\n---\n"
+            + ("filler words " * 20)
+            + "\n[5:00] secret needle at the end"
+        )
+
+    monkeypatch.setattr(fp, "fetch_transcript", fake_transcript)
+    # Without query: truncated to youtube.max_characters with next_offset set.
+    full = json.loads(run(tool_fns["fetch_page"](url="https://www.youtube.com/watch?v=dQw4w9WgXcQ")))
+    assert full["truncated"] is True
+    assert full["next_offset"] == 40
+    assert "query=" in full["note"]
+
+    # With query: finds needle past char 40, and does NOT contradictorily suggest query=.
+    found = json.loads(
+        run(
+            tool_fns["fetch_page"](
+                url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                query="needle",
+            )
+        )
+    )
+    assert found["match_count"] == 1
+    assert "query=" not in (found.get("note") or "")
+
+
+def test_truncation_hints_do_not_suggest_unsupported_or_active_params(monkeypatch, tool_fns):
+    """#28: Documents never suggest section=; active section=/query= aren't re-suggested."""
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 40)
+
+    # Document without query: suggests query=, NOT section=.
+    fetched_doc = _fetched(content_type="application/pdf", body=b"%PDF-1.4")
+    _patch_fetch(monkeypatch, fetched_doc)
+    monkeypatch.setattr(fp, "_tika_extract", lambda data, url, **kw: "A" * 200)
+    doc_out = json.loads(run(tool_fns["fetch_page"](url="https://example.com/a.pdf")))
+    assert doc_out["truncated"] is True
+    assert "query=" in doc_out["note"]
+    assert "section=" not in doc_out["note"]
+
+    # Document with query: suggests neither query= nor section=.
+    doc_q = json.loads(run(tool_fns["fetch_page"](url="https://example.com/a.pdf", query="A")))
+    assert doc_q["truncated"] is True
+    assert "query=" not in doc_q["note"]
+    assert "section=" not in doc_q["note"]
+
+    # HTML section without query: suggests query=, NOT section=.
+    html = "<article><h2>Overview</h2><p>" + ("Long sentence. " * 20) + "</p></article>"
+    _patch_fetch(monkeypatch, _fetched(text=html))
+    sec_out = json.loads(run(tool_fns["fetch_page"](url="https://example.com/p", section="Overview")))
+    assert sec_out["truncated"] is True
+    assert "query=" in sec_out["note"]
+    assert "section=" not in sec_out["note"]
+
+    # HTML with query: suggests section=, NOT query=.
+    q_out = json.loads(run(tool_fns["fetch_page"](url="https://example.com/p", query="Long")))
+    assert q_out["truncated"] is True
+    assert "query=" not in q_out["note"]
+    assert "section=" in q_out["note"]

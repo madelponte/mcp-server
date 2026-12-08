@@ -737,3 +737,141 @@ def test_reddit_oembed_is_direct_only_and_never_uses_flaresolverr(monkeypatch):
     with pytest.raises(pa.UnexpectedResourceHTMLError) as exc:
         run(pa.acquire_page(url))
     assert exc.value.status == 403
+
+
+def test_redirect_to_pdf_returning_html_challenge_triggers_document_recovery(monkeypatch):
+    """#17: Extensionless URL redirecting to .pdf with HTML challenge must not cache challenge."""
+    async def direct(*args, **kwargs):
+        return (
+            403,
+            {},
+            b"<html><body>Verify that you are human</body></html>",
+            "text/html",
+            False,
+            "https://example.com/files/report.pdf",
+        )
+
+    seen_urls = []
+
+    async def document_firecrawl(url):
+        seen_urls.append(url)
+        result = _artifact(
+            "# Quarterly Report\n\nRevenue increased steadily across all regions this quarter.\n\n"
+            "Margins expanded as operating costs declined year over year.",
+            via="firecrawl",
+            ctype="text/markdown",
+        )
+        result["url"] = url
+        result["resource_kind"] = "document_text"
+        return result
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", document_firecrawl)
+    out = run(pa.acquire_page("https://example.com/download?id=99"))
+    assert seen_urls == ["https://example.com/files/report.pdf"]
+    assert out["resource_kind"] == "document_text"
+    assert out["url"] == "https://example.com/files/report.pdf"
+
+
+@pytest.mark.parametrize("status", [404, 410, 451])
+def test_authoritative_html_error_at_document_url_skips_firecrawl(monkeypatch, status):
+    """#18: 404/410/451 HTML at a .pdf URL must not spend Firecrawl credits."""
+    async def direct(*args, **kwargs):
+        return (
+            status,
+            {},
+            b"<html><body><h1>Not Found</h1></body></html>",
+            "text/html",
+            False,
+            "https://example.com/missing.pdf",
+        )
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(
+        pa,
+        "_render_document_with_firecrawl",
+        lambda url: pytest.fail("Firecrawl should not be called on authoritative HTTP error"),
+    )
+    out = run(pa.acquire_page("https://example.com/missing.pdf"))
+    assert out["status"] == status
+    assert out["resource_kind"] == "html_at_document_url"
+
+
+def test_firecrawl_document_rejects_markdown_soft_404_with_probe_status(monkeypatch):
+    """#18: _firecrawl_document must pass probe_status and Markdown type so soft-404s are rejected."""
+    async def direct(*args, **kwargs):
+        return 403, {}, b"<html><body>Challenge</body></html>", "text/html", False
+
+    async def document_firecrawl(url):
+        result = _artifact(
+            "# Page Not Found\n\nThe requested document does not exist.",
+            via="firecrawl",
+            ctype="text/markdown",
+        )
+        result["url"] = url
+        result["title"] = "Page Not Found | Site"
+        result["resource_kind"] = "document_text"
+        return result
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", document_firecrawl)
+    with pytest.raises(pa.PageAcquisitionError, match="soft_404_after_http_403"):
+        run(pa.acquire_page("https://example.com/report.pdf"))
+
+
+def test_hedged_fetch_wakes_firecrawl_immediately_when_browser_fails(monkeypatch):
+    """#23: Fast FlareSolverr failure must not wait for the full hedge delay."""
+    import time
+
+    async def direct(*args, **kwargs):
+        return 200, {}, b"", "text/html", True
+
+    async def browser(url):
+        raise RuntimeError("FlareSolverr crashed")
+
+    async def firecrawl(url):
+        res = _artifact(
+            "<main><h1>Recovered</h1><p>" + ("Useful text. " * 20) + "</p></main>",
+            via="firecrawl",
+        )
+        res["url"] = url
+        return res
+
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+    monkeypatch.setattr(pa.cfg, "firecrawl_hedge_enabled", True)
+    monkeypatch.setattr(pa.cfg, "firecrawl_hedge_delay_seconds", 30.0)
+    monkeypatch.setattr(pa, "_direct_resource_fetch", direct)
+    monkeypatch.setattr(pa, "_render_with_flaresolverr", browser)
+    monkeypatch.setattr(pa, "_render_with_firecrawl", firecrawl)
+
+    start = time.monotonic()
+    out = run(pa.acquire_page("https://example.com/fast-fail"))
+    elapsed = time.monotonic() - start
+    assert out["via"] == "firecrawl"
+    assert elapsed < 2.0
+
+
+def test_firecrawl_helpers_reraise_ssrf_and_download_too_large(monkeypatch):
+    """#23: SSRFError and DownloadTooLargeError must propagate out of Firecrawl helpers."""
+    monkeypatch.setattr(pa.cfg, "firecrawl_api_key", "fc-test")
+
+    async def boom_ssrf(url):
+        raise pa.SSRFError("private IP")
+
+    async def boom_size(url):
+        raise pa.DownloadTooLargeError("too large")
+
+    monkeypatch.setattr(pa, "_render_with_firecrawl", boom_ssrf)
+    with pytest.raises(pa.SSRFError):
+        run(pa._firecrawl("https://example.com/a"))
+
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", boom_ssrf)
+    with pytest.raises(pa.SSRFError):
+        run(pa._firecrawl_document("https://example.com/a.pdf"))
+
+    monkeypatch.setattr(pa, "_render_document_with_firecrawl", boom_size)
+    with pytest.raises(pa.DownloadTooLargeError):
+        run(pa._firecrawl_document("https://example.com/a.pdf"))

@@ -183,21 +183,30 @@ def _attachment_root() -> Path | None:
 def _jail_attachment_path(raw: str, root: Path) -> Path:
     """Resolve ``raw`` inside ``root``; reject symlink/absolute escapes.
 
-    Error messages do not echo the caller-supplied path so a probe for
-    ``/etc/passwd`` cannot confirm that a file exists outside the jail.
+    Error messages do not echo the caller-supplied path or ``root`` so a probe
+    for ``/etc/passwd`` cannot confirm that a file exists outside the jail.
     """
     text = str(raw or "").strip()
     if not text:
         raise ToolError("Attachment path is empty.")
-    candidate = Path(text).expanduser()
-    if not candidate.is_absolute():
-        candidate = root / candidate
-    resolved = candidate.resolve(strict=False)
     try:
-        resolved.relative_to(root)
-    except ValueError:
-        raise ToolError("Attachment path is outside EMAIL_ATTACHMENT_ROOT.")
-    if not resolved.is_file():
+        # Never call .expanduser() on caller input: `~` must not resolve
+        # outside EMAIL_ATTACHMENT_ROOT (and fails with RuntimeError if HOME is unset).
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve(strict=False)
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            raise ToolError("Attachment path is outside EMAIL_ATTACHMENT_ROOT.")
+        if not resolved.is_file():
+            raise ToolError(
+                "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
+            )
+    except ToolError:
+        raise
+    except (OSError, ValueError, RuntimeError):
         raise ToolError(
             "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
         )
@@ -277,7 +286,8 @@ def _build_message(
     from_addr = (cfg.from_address or cfg.username).strip()
     from_name = (cfg.from_name or "").strip()
     msg["From"] = formataddr((from_name, from_addr)) if from_name else from_addr
-    msg["To"] = ", ".join(to_recipients)
+    if to_recipients:
+        msg["To"] = ", ".join(to_recipients)
     if cc_recipients:
         msg["Cc"] = ", ".join(cc_recipients)
     if reply_to:

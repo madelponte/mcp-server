@@ -110,6 +110,7 @@ _ARCHIVE_LISTING_EXCERPT_CHARS = 300
 # Compacted archive results, keyed by archive request URL, so paging through a
 # long thread with `offset` (or a re-fetch) does not re-download it.
 _reddit_archive_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
+_reddit_oauth_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 
 
 class RedditPostDeletedError(RuntimeError):
@@ -154,9 +155,9 @@ class _RedditRequestQueue:
         self._next_request_at = 0.0
 
     async def acquire(self, url: str) -> tuple[dict, Any, str, list[str]]:
-        # A cached archive result makes no upstream request, so it neither
-        # waits for nor consumes the quiet period.
-        cached = _reddit_archive_cached(url)
+        # A cached OAuth or archive result makes no upstream request, so it
+        # neither waits for nor consumes the quiet period.
+        cached = _reddit_cached_result(url)
         if cached is not None:
             return cached
         delay = cfg.reddit_request_delay_seconds
@@ -164,6 +165,11 @@ class _RedditRequestQueue:
             return await _acquire_reddit_unqueued(url)
 
         async with self._lock:
+            # Re-check after acquiring the lock in case an earlier concurrent
+            # waiter populated the cache while we waited.
+            cached = _reddit_cached_result(url)
+            if cached is not None:
+                return cached
             wait = self._next_request_at - time.monotonic()
             if wait > 0:
                 await anyio.sleep(wait)
@@ -215,8 +221,14 @@ def _rss_response_means_retired(fetched: dict) -> bool:
 
 
 def _is_reddit_search_url(url: str) -> bool:
-    segments = [s for s in _reddit_clean_path(url).split("/") if s]
-    return bool(segments) and segments[-1].lower() == "search"
+    segments = [s.lower() for s in _reddit_clean_path(url).split("/") if s]
+    if segments == ["search"]:
+        return True
+    return (
+        len(segments) == 3
+        and segments[0] in {"r", "u", "user"}
+        and segments[2] == "search"
+    )
 
 
 def _normalize_reddit_url(url: str) -> str:
@@ -463,6 +475,46 @@ def _compact_reddit_json(data: Any) -> Any:
             if more_children:
                 result["more_children"] = more_children
             return result
+
+        if isinstance(data, dict) and data.get("kind") == "Listing":
+            children = (data.get("data") or {}).get("children") or []
+            items: list[dict] = []
+            for node in children:
+                if not isinstance(node, dict):
+                    continue
+                kind = node.get("kind")
+                d = node.get("data") or {}
+                if not isinstance(d, dict):
+                    continue
+                if kind == "t3":
+                    item: dict[str, Any] = {
+                        "id": d.get("id"),
+                        "title": d.get("title"),
+                        "author": d.get("author"),
+                        "subreddit": d.get("subreddit"),
+                        "score": d.get("score"),
+                        "num_comments": d.get("num_comments"),
+                        "permalink": d.get("permalink"),
+                        "url": d.get("url"),
+                        "created_utc": d.get("created_utc"),
+                    }
+                    selftext = d.get("selftext")
+                    if isinstance(selftext, str) and selftext.strip():
+                        item["text"] = selftext
+                    items.append({k: v for k, v in item.items() if v is not None})
+                elif kind == "t1":
+                    item = {
+                        "id": d.get("id"),
+                        "title": d.get("link_title"),
+                        "author": d.get("author"),
+                        "subreddit": d.get("subreddit"),
+                        "score": d.get("score"),
+                        "permalink": d.get("permalink"),
+                        "body": d.get("body"),
+                        "created_utc": d.get("created_utc"),
+                    }
+                    items.append({k: v for k, v in item.items() if v is not None})
+            return {"items": items, "items_returned": len(items)}
     except Exception:
         pass
     return data
@@ -983,6 +1035,35 @@ def _archive_listing_cache_key(requests: dict[str, tuple[str, dict]]) -> str:
     ))
 
 
+def _reddit_oauth_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
+    """Return a cached OAuth result when OAuth is enabled and the URL is cached."""
+    if not _reddit_oauth_requested():
+        return None
+    cached = _reddit_oauth_cache.get(_reddit_oauth_url(url))
+    if cached is None:
+        return None
+    fetched, compact = cached
+    return fetched, compact, "oauth", ["OAuth JSON succeeded (cached)"]
+
+
+def _reddit_cached_result(url: str) -> tuple[dict, Any, str, list[str]] | None:
+    """Return any cached Reddit result in priority order (OAuth, then archive)."""
+    cached = _reddit_oauth_cached(url)
+    if cached is not None:
+        return cached
+    return _reddit_archive_cached(url)
+
+
+def _cache_reddit_oauth(url: str, fetched: dict, compact: Any) -> None:
+    """Cache a compacted OAuth result when it fits within cache_max_item_bytes."""
+    limit = cfg.cache_max_item_bytes
+    if limit > 0:
+        size = len((fetched.get("text") or "").encode("utf-8"))
+        if size > limit:
+            return
+    _reddit_oauth_cache.set(_reddit_oauth_url(url), (fetched, compact))
+
+
 def _reddit_archive_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
     """Return a cached archive acquisition for `url` without any network I/O.
 
@@ -1390,11 +1471,16 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
     is_post = _is_reddit_post_url(url)
 
     if _reddit_oauth_requested():
+        cached_oauth = _reddit_oauth_cached(url)
+        if cached_oauth is not None:
+            return cached_oauth
         try:
             fetched = await _fetch_reddit_oauth(url)
             parsed = json.loads(fetched.get("text") or "")
+            compact = _compact_reddit_json(parsed)
+            _cache_reddit_oauth(url, fetched, compact)
             trace.append("OAuth JSON succeeded")
-            return fetched, _compact_reddit_json(parsed), "oauth", trace
+            return fetched, compact, "oauth", trace
         except Exception as exc:
             failure = _reddit_failure_trace("OAuth JSON", exc)
             errors.append(failure)

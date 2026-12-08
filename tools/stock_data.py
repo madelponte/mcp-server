@@ -230,12 +230,47 @@ def _metric_targets(metric: str) -> set[str]:
     return {key, *_FINANCIAL_METRIC_ALIASES.get(key, set())}
 
 
+def _is_missing(val: Any) -> bool:
+    """True for None, NaN, and pandas NaT without raising on non-scalars."""
+    if val is None:
+        return True
+    try:
+        if val != val:
+            return True
+    except Exception:
+        pass
+    return type(val).__name__ == "NaTType"
+
+
+def _safe_date_str(val: Any) -> str | None:
+    """Format a Timestamp/date/string as YYYY-MM-DD, returning None for NaT/NaN/None."""
+    if _is_missing(val):
+        return None
+    if hasattr(val, "strftime"):
+        try:
+            return val.strftime("%Y-%m-%d")
+        except (ValueError, TypeError):
+            return None
+    text = str(val).strip()
+    return text or None
+
+
+def _safe_str(val: Any) -> str | None:
+    """Return a non-empty string, or None for None/NaN/NaT/blank."""
+    if _is_missing(val):
+        return None
+    text = str(val).strip()
+    return text or None
+
+
 def _metric_matches(label: str, targets: set[str]) -> bool:
     label_key = _metric_key(label)
+    if not label_key:
+        return False
     for target in targets:
         if not target:
             continue
-        if label_key == target or label_key in target:
+        if label_key == target:
             return True
         if target == "revenue":
             # "revenue" should catch Total/Operating Revenue, but not
@@ -653,8 +688,21 @@ def _finnhub_search(query: str, limit: int) -> list[dict]:
     """Look up tickers by company name via Finnhub's symbol search."""
     token = _finnhub_require_key()
     data = _http_get_json("https://finnhub.io/api/v1/search", {"q": query, "token": token})
+    raw_items = [item for item in (data.get("result") or []) if isinstance(item, dict)]
+    target = query.strip().upper()
+    if target:
+        # Promote exact ticker matches before slicing to `limit` so foreign/ETF
+        # prefix matches don't push the exact symbol past the window.
+        exact = [
+            item for item in raw_items
+            if isinstance(item.get("symbol"), str)
+            and item["symbol"].strip().upper() == target
+        ]
+        if exact:
+            exact_ids = {id(item) for item in exact}
+            raw_items = exact + [item for item in raw_items if id(item) not in exact_ids]
     results = []
-    for item in (data.get("result") or [])[:limit]:
+    for item in raw_items[:limit]:
         results.append({
             "symbol": item.get("symbol"),
             "description": item.get("description"),
@@ -769,11 +817,7 @@ def _yfinance_profile(symbol: str) -> dict | None:
             "pb_ratio": _safe_float(info.get("priceToBook")),
             "eps_trailing": _safe_float(info.get("trailingEps")),
             "eps_forward": _safe_float(info.get("forwardEps")),
-            "dividend_yield_percent": (
-                dividend_yield * 100
-                if dividend_yield is not None and dividend_yield < 1
-                else dividend_yield
-            ),
+            "dividend_yield_percent": dividend_yield,
             "dividend_rate": _safe_float(info.get("dividendRate")),
             "beta": _safe_float(info.get("beta")),
             "52_week_high": _safe_float(info.get("fiftyTwoWeekHigh")),
@@ -822,7 +866,7 @@ def _yfinance_financials(symbol: str, statement: str, period: str, limit: int) -
 
     periods = []
     for col in df.columns:
-        col_label = col.strftime("%Y-%m-%d") if hasattr(col, "strftime") else str(col)
+        col_label = _safe_date_str(col) or str(col)
         data_dict: dict[str, Any] = {}
         for row_label in df.index:
             val = df.at[row_label, col]
@@ -856,7 +900,7 @@ def _yfinance_earnings(symbol: str, limit: int) -> dict | None:
         if df is not None and not df.empty:
             df = df.iloc[:limit]
             for idx, row in df.iterrows():
-                period_label = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
+                period_label = _safe_date_str(idx)
                 rows.append({
                     "period": period_label,
                     "actual_eps": _safe_float(row.get("epsActual")),
@@ -873,7 +917,7 @@ def _yfinance_earnings(symbol: str, limit: int) -> dict | None:
             if df is not None and not df.empty and "Diluted EPS" in df.index:
                 for col in df.columns[:limit]:
                     rows.append({
-                        "period": col.strftime("%Y-%m-%d") if hasattr(col, "strftime") else str(col),
+                        "period": _safe_date_str(col),
                         "actual_eps": _safe_float(df.at["Diluted EPS", col]),
                         "estimated_eps": None,
                         "surprise": None,
@@ -943,13 +987,14 @@ def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
     shares_bought = shares_sold = 0
     buy_count = sell_count = neutral_count = 0
     for _, row in df.iterrows():
-        start = row.get("Start Date")
-        tx_date = start.strftime("%Y-%m-%d") if hasattr(start, "strftime") else (str(start) if start is not None else None)
+        tx_date = _safe_date_str(row.get("Start Date"))
         # Filter to the requested lookback window when a date is available.
         if tx_date and tx_date < from_date:
             continue
 
-        text = str(row.get("Text") or row.get("Transaction") or "").lower()
+        text_val = _safe_str(row.get("Text"))
+        tx_val = _safe_str(row.get("Transaction"))
+        text = (text_val or tx_val or "").lower()
         shares = _safe_int(row.get("Shares")) or 0
         if "sale" in text or "sell" in text:
             direction = "sell"
@@ -964,11 +1009,11 @@ def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
             neutral_count += 1
 
         transactions.append({
-            "name": row.get("Insider"),
-            "position": row.get("Position"),
+            "name": _safe_str(row.get("Insider")),
+            "position": _safe_str(row.get("Position")),
             "transaction_date": tx_date,
             "direction": direction,
-            "transaction_type": row.get("Transaction") or row.get("Text"),
+            "transaction_type": tx_val or text_val,
             "shares": shares,
             "value": _safe_float(row.get("Value")),
         })
@@ -1032,7 +1077,9 @@ def _yfinance_history(symbol: str, bars: int, interval: str = "1d") -> dict | No
     df = df.tail(bars)
     rows = []
     for idx, row in df.iterrows():
-        bar_date = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
+        bar_date = _safe_date_str(idx)
+        if not bar_date:
+            continue
         rows.append({
             "date": bar_date,
             "open": _safe_float(row.get("Open")),
@@ -1081,9 +1128,9 @@ def _yfinance_dividends(symbol: str, max_events: int) -> dict | None:
     dividends = []
     if div is not None and not div.empty:
         for idx, amt in div.tail(max_events).items():
-            d = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
+            d = _safe_date_str(idx)
             amount = _safe_float(amt)
-            if amount is None:
+            if not d or amount is None:
                 continue
             dividends.append({"date": d, "amount": amount})
         dividends.reverse()  # most recent first
@@ -1091,9 +1138,9 @@ def _yfinance_dividends(symbol: str, max_events: int) -> dict | None:
     splits = []
     if spl is not None and not spl.empty:
         for idx, ratio in spl.tail(max_events).items():
-            d = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
+            d = _safe_date_str(idx)
             r = _safe_float(ratio)
-            if not r:
+            if not d or not r:
                 continue
             splits.append({"date": d, "ratio": r})
         splits.reverse()
@@ -1146,13 +1193,9 @@ def _yfinance_ownership(symbol: str, max_holders: int) -> dict | None:
         ih = ticker.institutional_holders
         if ih is not None and not ih.empty:
             for _, row in ih.head(max_holders).iterrows():
-                date_val = row.get("Date Reported")
-                date_str = (
-                    date_val.strftime("%Y-%m-%d") if hasattr(date_val, "strftime")
-                    else (str(date_val) if date_val is not None else None)
-                )
+                date_str = _safe_date_str(row.get("Date Reported"))
                 holders.append({
-                    "holder": row.get("Holder"),
+                    "holder": _safe_str(row.get("Holder")),
                     "shares": _safe_int(row.get("Shares")),
                     "date_reported": date_str,
                     "percent_held": _safe_float(row.get("pctHeld")),
@@ -1326,7 +1369,7 @@ def _fmp_earnings(symbol: str, limit: int) -> dict | None:
         estimate = _safe_float(row.get("epsEstimated"))
         surprise = (actual - estimate) if (actual is not None and estimate is not None) else None
         surprise_pct = (
-            (surprise / estimate * 100)
+            (surprise / abs(estimate) * 100)
             if (surprise is not None and estimate not in (None, 0))
             else None
         )
@@ -1928,6 +1971,9 @@ def register(mcp: FastMCP) -> None:
             *(_fetch_company(q, *args) for q in queries),
             return_exceptions=True,
         )
+        for res in settled:
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
         results: list[dict] = []
         failures = 0
         for q, res in zip(queries, settled):

@@ -148,3 +148,13 @@ def test_fetch_transcript_closes_session_and_redacts_proxy_password(monkeypatch)
     assert "p@ssword" not in str(exc.value)
     assert "p%40ssword" not in str(exc.value)
     assert "REDACTED" in str(exc.value)
+
+
+def test_youtube_url_case_insensitive_scheme_and_path_boundary():
+    """#28: Uppercase HTTPS:// works and /shorts/<id>EXTRA is rejected."""
+    assert is_youtube_video_url(f"HTTPS://www.youtube.com/watch?v={VIDEO_ID}") is True
+    assert _extract_video_id(f"HTTP://youtu.be/{VIDEO_ID}") == VIDEO_ID
+    assert _extract_video_id(f"HTTPS://www.youtube.com/shorts/{VIDEO_ID}/") == VIDEO_ID
+    assert is_youtube_video_url(f"https://www.youtube.com/shorts/{VIDEO_ID}EXTRA") is False
+    with pytest.raises(ValueError):
+        _extract_video_id(f"https://www.youtube.com/embed/{VIDEO_ID}123")
