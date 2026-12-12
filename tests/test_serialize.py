@@ -89,3 +89,17 @@ def test_log_call_silent_when_debug_off(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG, logger="test.serialize.off"):
         log_call(log, "mytool", a=1)
     assert caplog.records == []
+
+
+def test_url_credential_secrets_extracts_encoded_and_token_userinfo():
+    from tools.serialize import redact_secrets, url_credential_secrets
+
+    secrets = url_credential_secrets("https://user:p%40ss@host.example:9998/tika")
+    assert "p%40ss" in secrets
+    assert "p@ss" in secrets
+    assert redact_secrets("failed with p@ss and p%40ss", *secrets) == (
+        "failed with REDACTED and REDACTED"
+    )
+    assert "tok123" in url_credential_secrets("https://tok123@host.example/v1")
+    assert "onlypass" in url_credential_secrets("https://:onlypass@host.example/v1")
+    assert url_credential_secrets("http://[::1/") == ()

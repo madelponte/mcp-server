@@ -63,6 +63,33 @@ def redact_secrets(text: Any, *secrets: str) -> str:
     return rendered
 
 
+def url_credential_secrets(raw_url: str | None) -> tuple[str, ...]:
+    """Extract userinfo/password credential fragments from a URL for redaction.
+
+    Handles percent-encoded passwords, blank-username passwords (``:pass@``),
+    and token-as-username URLs (``token@``), while ignoring malformed URLs so
+    error reporting never crashes.
+    """
+    import urllib.parse
+
+    if not raw_url:
+        return ()
+    try:
+        netloc = urllib.parse.urlparse(raw_url).netloc
+    except ValueError:
+        return ()
+    userinfo, sep, _host = netloc.rpartition("@")
+    if not sep or not userinfo:
+        return ()
+    user, colon, password = userinfo.partition(":")
+    candidates: list[str] = [userinfo, urllib.parse.unquote(userinfo)]
+    if colon and password:
+        candidates.extend([password, urllib.parse.unquote(password)])
+    elif user:
+        candidates.extend([user, urllib.parse.unquote(user)])
+    return tuple(c for c in candidates if c)
+
+
 def to_json(payload: Any, *, default=str) -> str:
     """Serialize a tool result to a JSON string.
 

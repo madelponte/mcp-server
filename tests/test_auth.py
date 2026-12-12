@@ -203,3 +203,19 @@ def test_rejection_logging_is_throttled_and_counts_suppressed(caplog):
     ]
     assert len(warnings) == 2
     assert "2 more suppressed" in warnings[1]
+
+
+@pytest.mark.parametrize(
+    "header_value",
+    [
+        f"bearer {TOKEN}".encode("ascii"),
+        f"BEARER {TOKEN}".encode("ascii"),
+        f"BeArEr   {TOKEN}  ".encode("ascii"),
+    ],
+)
+def test_bearer_scheme_is_case_insensitive(header_value):
+    """#33: RFC 9110 / RFC 6750 require case-insensitive auth-scheme matching."""
+    mw = BearerAuthMiddleware(_dummy_app, TOKEN)
+    events, send, receive = _collect_sends()
+    run(mw(_http_scope([(b"authorization", header_value)]), receive, send))
+    assert events[0]["status"] == 200

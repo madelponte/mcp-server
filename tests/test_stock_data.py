@@ -28,6 +28,12 @@ from tools.stock_data import (
 from conftest import run
 
 
+@pytest.fixture(autouse=True)
+def _clear_stock_cache(monkeypatch):
+    """Isolate stock tests from cross-test TTLCache hits."""
+    monkeypatch.setattr(stock, "_cache", TTLCache(60, 512))
+
+
 # --------------------------- safe coercion ---------------------------
 
 def test_safe_float():
@@ -806,3 +812,209 @@ def test_get_company_data_skips_beyond_max_symbols(monkeypatch, tool_fns):
     # MSFT skipped past the per-call limit.
     assert any("Skipped" in r.get("error", "") for r in out["results"])
     assert "note" in out
+
+
+def test_metric_matches_rejects_empty_and_inverted_substrings():
+    """#25: Empty label never matches, and shorter unrelated labels don't match longer targets."""
+    assert stock._metric_matches("", stock._metric_targets("ebitda")) is False
+    assert stock._metric_matches("---", stock._metric_targets("revenue")) is False
+    assert stock._metric_matches("EBIT", stock._metric_targets("ebitda")) is False
+    assert stock._metric_matches("Cash", stock._metric_targets("free_cash_flow")) is False
+    assert stock._metric_matches("EBITDA", stock._metric_targets("ebitda")) is True
+    assert stock._metric_matches("Total Revenue", stock._metric_targets("revenue")) is True
+    assert stock._metric_matches("Cost Of Revenue", stock._metric_targets("revenue")) is False
+
+
+def test_yfinance_profile_preserves_sub_one_percent_dividend_yield(monkeypatch):
+    """#25: Current yfinance already returns dividendYield as a percentage; don't multiply by 100."""
+    class _Ticker:
+        info = {
+            "longName": "Apple Inc.",
+            "symbol": "AAPL",
+            "dividendYield": 0.42,
+            "profitMargins": 0.25,
+        }
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", lambda s: _Ticker())
+    out = stock._yfinance_profile("AAPL")
+    assert out["key_metrics"]["dividend_yield_percent"] == 0.42
+    assert out["key_metrics"]["profit_margin_percent"] == 25.0
+
+
+def test_yfinance_insiders_and_ownership_tolerate_nat_and_nan(monkeypatch):
+    """#25: pd.NaT dates and float('nan') Text/Transaction must not crash or mask fallback text."""
+    import pandas as pd
+
+    class _Ticker:
+        insider_transactions = pd.DataFrame([
+            {
+                "Start Date": pd.NaT,
+                "Text": float("nan"),
+                "Transaction": "Sale at price 150",
+                "Insider": "Alice",
+                "Position": float("nan"),
+                "Shares": 100,
+                "Value": 15000.0,
+            }
+        ])
+        major_holders = None
+        institutional_holders = pd.DataFrame([
+            {
+                "Holder": "Vanguard",
+                "Shares": 1000,
+                "Date Reported": pd.NaT,
+                "pctHeld": 0.08,
+                "Value": 100000.0,
+            }
+        ])
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", lambda s: _Ticker())
+    insiders = stock._yfinance_insider_transactions("AAPL", weeks=12)
+    assert insiders is not None
+    tx = insiders["transactions"][0]
+    assert tx["transaction_date"] is None
+    assert tx["direction"] == "sell"
+    assert tx["transaction_type"] == "Sale at price 150"
+    assert tx["position"] is None
+
+    own = stock._yfinance_ownership("AAPL", max_holders=5)
+    assert own["institutional_holders"][0]["date_reported"] is None
+
+
+def test_fmp_earnings_uses_abs_estimate_for_negative_eps(monkeypatch):
+    """#25: Beating a negative EPS estimate produces a positive surprise_percent."""
+    monkeypatch.setattr(
+        stock,
+        "_fmp_get",
+        lambda path, params: [
+            {"date": "2026-01-31", "epsActual": -0.5, "epsEstimated": -1.0}
+        ],
+    )
+    out = stock._fmp_earnings("LOSS", limit=4)
+    row = out["earnings"][0]
+    assert row["surprise"] == 0.5
+    assert row["surprise_percent"] == 50.0
+
+
+def test_finnhub_search_promotes_exact_symbol_before_slicing(monkeypatch):
+    """#25: Exact ticker match past index `limit` must be promoted before slicing."""
+    monkeypatch.setattr(stock, "_finnhub_require_key", lambda: "tok")
+    raw = [{"symbol": f"F.{i}", "description": f"Foreign {i}", "type": "ETP"} for i in range(12)]
+    raw.append({"symbol": "F", "description": "FORD MOTOR CO", "type": "Common Stock"})
+    monkeypatch.setattr(stock, "_http_get_json", lambda url, params: {"result": raw})
+    out = stock._finnhub_search("F", limit=5)
+    assert len(out) == 5
+    assert out[0]["symbol"] == "F"
+
+
+def test_get_company_data_propagates_cancelled_error(monkeypatch, tool_fns):
+    """#25: Batch asyncio.gather must re-raise asyncio.CancelledError rather than swallowing it."""
+    import asyncio
+
+    async def cancel_fetch(raw_query, *args):
+        if raw_query == "MSFT":
+            raise asyncio.CancelledError()
+        return {"symbol": raw_query, "sections": ["quote"], "data": {"quote": {}}}
+
+    monkeypatch.setattr(stock, "_fetch_company", cancel_fetch)
+    fn = tool_fns["get_company_data"]
+    with pytest.raises(asyncio.CancelledError):
+        run(fn(symbol=["AAPL", "MSFT"], sections=["quote"]))
+
+
+def test_yfinance_results_are_cached(monkeypatch):
+    """#44: Repeated yfinance fetches reuse the TTLCache instead of hitting Yahoo again."""
+    calls = 0
+
+    class FakeTicker:
+        info = {"longName": "Apple Inc.", "symbol": "AAPL", "sector": "Technology"}
+
+    def fake_ticker(sym):
+        nonlocal calls
+        calls += 1
+        return FakeTicker()
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", fake_ticker)
+    first = stock._yfinance_profile("AAPL")
+    second = stock._yfinance_profile("AAPL")
+    assert first == second
+    assert calls == 1
+
+
+def test_obvious_uppercase_ticker_skips_search_with_allcaps_name_fallback(monkeypatch):
+    """#44: Canonical uppercase tickers skip search, while all-caps names still resolve on empty data."""
+    search_calls = []
+
+    def fake_search(query, limit):
+        search_calls.append(query)
+        if query == "APPLE":
+            return [{"symbol": "AAPL", "description": "Apple Inc", "type": "Common Stock"}], [], "finnhub"
+        return [], [], "finnhub"
+
+    monkeypatch.setattr(stock, "_search_symbols", fake_search)
+    assert _resolve_symbol("AAPL") == ("AAPL", None)
+    assert search_calls == []
+
+    # All-caps company name ("APPLE") falls back to search when initial sections fail.
+    def fake_quote(symbol, opts):
+        if symbol == "AAPL":
+            return {"provider": "x", "symbol": "AAPL", "price": 200.0}, []
+        return None, ["no data"]
+
+    monkeypatch.setitem(stock._SECTION_FETCHERS, "quote", fake_quote)
+    payload = run(
+        stock._fetch_company(
+            "APPLE", ["quote"], "income", "annual", None, None, None, None, None, "1d"
+        )
+    )
+    assert payload["symbol"] == "AAPL"
+    assert payload["resolved_from"]["query"] == "APPLE"
+    assert search_calls == ["APPLE"]
+
+
+def test_stock_close_clients_closes_tracked_sessions(monkeypatch):
+    """#45: close_clients() closes every tracked thread-local requests.Session."""
+    closed = []
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(stock.requests, "Session", FakeSession)
+    run(stock.close_clients())
+    s1 = stock._session_for_thread()
+    assert stock._session_for_thread() is s1
+    run(stock.close_clients())
+    assert s1 in closed
+    s2 = stock._session_for_thread()
+    assert s2 is not s1
+    run(stock.close_clients())
+
+
+def test_stock_rejects_non_string_sections_json_items_and_guards_malformed_provider_payloads(
+    monkeypatch, tool_fns
+):
+    """#42: Non-string sections items raise ToolError; malformed news/earnings payloads return None."""
+    with pytest.raises(ToolError, match="section name strings"):
+        run(tool_fns["get_company_data"](symbol="AAPL", sections='[123, "quote"]'))
+
+    monkeypatch.setattr(stock.cfg, "finnhub_api_key", "fh-key")
+    monkeypatch.setattr(stock, "_http_get_json", lambda *a, **kw: {"error": "not a list"})
+    assert stock._finnhub_earnings("AAPL", 4) is None
+    assert stock._finnhub_news("AAPL", 4) is None
+
+    monkeypatch.setattr(stock, "_http_get_json", lambda *a, **kw: ["not-a-dict", None])
+    assert stock._finnhub_earnings("AAPL", 4) is None
+    assert stock._finnhub_news("AAPL", 4) is None
+
+    class BadNewsTicker:
+        news = ["not-a-dict", {"content": "not-a-dict", "title": "Fallback title", "publisher": "Pub"}]
+
+    monkeypatch.setattr(stock, "_yfinance_ticker", lambda sym: BadNewsTicker())
+    res = stock._yfinance_news("AAPL", 5)
+    assert res is not None
+    assert res["count"] == 1
+    assert res["articles"][0]["headline"] == "Fallback title"

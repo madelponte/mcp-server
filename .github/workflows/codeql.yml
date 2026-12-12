@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_run:
+    workflows: ["Build and Publish Docker image"]
+    types: [completed]
+    branches: [main]
   schedule:
     - cron: "0 0 * * 0"  # weekly, Sunday 00:00 UTC
 
@@ -12,6 +16,7 @@ jobs:
   codeql:
     name: CodeQL (Python)
     runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run'
     permissions:
       actions: read
       contents: read
@@ -36,9 +41,15 @@ jobs:
   image-scan:
     name: Docker image vulnerability scan (Trivy)
     runs-on: ubuntu-latest
-    # Scans the published :latest image, so skip PRs (which haven't published a
-    # new image) — it runs on pushes to main and on the weekly cron.
-    if: github.event_name != 'pull_request'
+    # Scans the published :latest image after Build and Publish Docker image
+    # finishes on main (avoiding racing against an in-progress publish), plus
+    # on the weekly cron to catch newly disclosed CVEs in the existing image.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
     permissions:
       contents: read
       packages: read          # pull the image from GHCR

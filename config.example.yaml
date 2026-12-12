@@ -274,6 +274,8 @@ stock:
   request_timeout: 15
   # Cache responses this many seconds (0 disables).
   cache_ttl_seconds: 60
+  # Maximum cached stock responses (0 = unbounded).
+  cache_max_entries: 512
   # The max_* values below are upper bounds, not fixed amounts. get_company_data
   # lets the model request a smaller range per call (periods / news_items /
   # insider_weeks / history_bars); anything larger is clamped so a response
@@ -335,9 +337,20 @@ geocoding:
   # Backends. Defaults are the public OpenStreetMap APIs. To self-host, point
   # these at your own deployments (and set min_request_interval_seconds to 0).
   nominatim_url: "https://nominatim.openstreetmap.org"
+  # overpass-api.de's policy excludes apps and commercial/AI use, and it bans
+  # heavy callers permanently (a 200 JSON "permanently banned" notice). For
+  # anything beyond light personal use, self-host (b1tw153/overpass-api Docker
+  # image) or use a keyed provider whose key goes in the URL path, e.g.
+  # https://api.overpass.ch/v1/<KEY>/interpreter or
+  # https://api.overspan.dev/<KEY>/api/interpreter.
   overpass_url: "https://overpass-api.de/api/interpreter"
-  # Failover endpoints for transient timeout/429/502/503/504 responses. Clear it
-  # when self-hosting if queries must never leave your server. List or string.
+  # Failover endpoints, tried in order when an endpoint times out, rate-limits,
+  # returns any HTTP error but 400 (bad query), or answers with a ban notice or
+  # a non-JSON error page. Other public instances:
+  # https://lz4.overpass-api.de/api/interpreter (same operator and ban list),
+  # https://maps.mail.ru/osm/tools/overpass/api/interpreter (often 504s under
+  # load). Clear it when self-hosting if queries must never leave your server.
+  # List or string.
   overpass_fallback_urls: "https://overpass.openstreetmap.fr/api/interpreter"
   # Nominatim's usage policy REQUIRES a descriptive User-Agent identifying your
   # app (a generic browser UA is not allowed). Customize it, ideally with contact

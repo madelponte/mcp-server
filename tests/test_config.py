@@ -740,3 +740,49 @@ def test_example_config_file_is_loadable_and_fully_current(tmp_path, caplog):
     assert "ignoring unknown" not in caplog.text
     assert "unknown section" not in caplog.text
     assert loaded.server.transport in ("streamable-http", "sse", "stdio")
+
+
+@pytest.mark.parametrize(
+    "yaml_body, match",
+    [
+        ("server:\n  transport: websocket\n", "server.transport"),
+        ("server:\n  log_level: VERBOSE\n", "server.log_level"),
+        ("web_search:\n  brave_country: USA\n", "web_search.brave_country"),
+        ("web_search:\n  brave_search_lang: 123\n", "web_search.brave_search_lang"),
+        ("web_search:\n  brave_freshness: decade\n", "web_search.brave_freshness"),
+        (
+            "web_search:\n  brave_freshness: 2025-10-01 to 2025-01-01\n",
+            "web_search.brave_freshness",
+        ),
+        ("web_search:\n  brave_safesearch: high\n", "web_search.brave_safesearch"),
+        (
+            "web_search:\n  brave_context_threshold_mode: ultra\n",
+            "web_search.brave_context_threshold_mode",
+        ),
+    ],
+)
+def test_invalid_string_enums_fail_fast_with_config_error(tmp_path, yaml_body, match):
+    """#34: Invalid transport, log_level, and Brave defaults raise ConfigError at load time."""
+    path = write(tmp_path, yaml_body)
+    with pytest.raises(config.ConfigError, match=match):
+        load_config(path, env=NO_ENV)
+
+
+def test_log_level_warn_normalizes_to_warning_and_bootstrap_defers_logs(
+    tmp_path, monkeypatch, caplog
+):
+    """#34: WARN normalizes to WARNING for uvicorn; _bootstrap(_defer_logs=True) buffers logs."""
+    path = write(tmp_path, "server:\n  log_level: warn\nunknown_sec:\n  x: 1\n")
+    loaded = load_config(path, env=NO_ENV)
+    assert loaded.server.log_level == "WARNING"
+
+    monkeypatch.setattr(config, "_BOOTSTRAP_LOGS", [])
+    caplog.clear()
+    with caplog.at_level("INFO", logger="config"):
+        config._bootstrap(env={"MCP_CONFIG_FILE": str(path)}, _defer_logs=True)
+        assert caplog.records == []
+        assert len(config._BOOTSTRAP_LOGS) >= 2
+        config.emit_bootstrap_logs()
+        assert config._BOOTSTRAP_LOGS == []
+    assert "unknown_sec" in caplog.text
+    assert "Loaded configuration from" in caplog.text

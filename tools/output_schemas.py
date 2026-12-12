@@ -155,7 +155,7 @@ PLACES_OUTPUT_SCHEMA = {
 EMAIL_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "status": {"enum": ["sent", "partial", "failed"], "type": "string"},
+        "status": {"enum": ["sent", "partial"], "type": "string"},
         "subject": {"type": "string"},
         "recipients": {
             "type": "object",

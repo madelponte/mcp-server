@@ -25,7 +25,6 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
-_BEARER_PREFIX = b"Bearer "
 # Rejections are logged at most this often (seconds) so a misbehaving client or
 # an active probe can't flood the log; rejections in between are counted and
 # reported with the next warning.
@@ -79,10 +78,12 @@ def _coerce_tokens(tokens: TokenInput | None) -> list[BearerToken]:
 def _bearer_value(headers: Iterable[tuple[bytes, bytes]]) -> bytes | None:
     """Extract the bearer token from a raw ASGI header list (first one wins)."""
     for name, value in headers:
-        if name == b"authorization":
-            if not value.startswith(_BEARER_PREFIX):
+        if name.lower() == b"authorization":
+            stripped = value.lstrip(b" \t")
+            scheme, sep, rest = stripped.partition(b" ")
+            if not sep or scheme.lower() != b"bearer":
                 return None
-            return value[len(_BEARER_PREFIX) :].strip()
+            return rest.strip()
     return None
 
 

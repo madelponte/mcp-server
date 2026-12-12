@@ -31,10 +31,9 @@ WORKDIR /app
 
 COPY --from=builder /opt/venv /opt/venv
 
-# Create the runtime identity before copying the app so COPY can set ownership
-# without adding a duplicate chown layer.
+# Keep application code owned by root (read-only to appuser at runtime).
 RUN useradd --create-home --uid 10001 appuser
-COPY --chown=appuser:appuser . .
+COPY . .
 
 EXPOSE 8000
 

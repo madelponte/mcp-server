@@ -762,3 +762,29 @@ def test_search_web_failure_raises_and_redacts_key(monkeypatch, tool_fns):
         run(tool_fns["search_web"](query="test"))
     assert "brave-test-key" not in str(exc.value)
     assert "REDACTED" in str(exc.value)
+
+
+def test_retry_after_ignores_ratelimit_reset_on_503_with_remaining_quota():
+    """#27: X-RateLimit-Reset must not delay/abort retries on 502/503/504 when quota remains."""
+    resp_503 = httpx.Response(
+        503,
+        headers={
+            "X-RateLimit-Reset": "60, 2592000",
+            "X-RateLimit-Remaining": "10, 1000",
+        },
+    )
+    assert ws._retry_after_seconds(resp_503) is None
+
+    # Exhausted window still applies even on 503.
+    resp_503_exhausted = httpx.Response(
+        503,
+        headers={
+            "X-RateLimit-Reset": "5, 2592000",
+            "X-RateLimit-Remaining": "0, 1000",
+        },
+    )
+    assert ws._retry_after_seconds(resp_503_exhausted) == 5.0
+
+    # HTTP 429 without Remaining falls back to min(resets).
+    resp_429 = httpx.Response(429, headers={"X-RateLimit-Reset": "2, 3600"})
+    assert ws._retry_after_seconds(resp_429) == 2.0
