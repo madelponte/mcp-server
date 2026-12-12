@@ -783,3 +783,29 @@ def test_heading_anchor_records_avoids_dash_2_collisions():
     anchors = [rec["anchor"] for rec in records.values()]
     assert len(anchors) == 4
     assert len(set(anchors)) == 4
+
+
+def test_section_walks_never_hash_or_compare_tags(monkeypatch):
+    """bs4 Tag.__hash__ serializes the subtree and __eq__ compares subtrees, so
+    set/`in`-based ancestry checks made section lookups on large pages (e.g. a
+    1 MB Wikipedia article) take minutes. Ancestry must use identity only."""
+    from bs4 import Tag
+
+    def boom(self, *args):
+        raise AssertionError("section walk hashed or compared a Tag by value")
+
+    html = (
+        "<html><body><nav><h2>Menu</h2><p>nav</p></nav><main><article>"
+        "<h1>Doc</h1><h2>History</h2><div><p>Alpha <b>bold</b>.</p>"
+        "<img src='/a.png' alt='Diagram' width='400' height='300'></div>"
+        "<aside><p>aside</p></aside><h3>Sub</h3><p>Beta.</p>"
+        "<h2>Other</h2><p>Gamma.</p></article></main>"
+        "<footer><p>foot</p></footer></body></html>"
+    )
+    monkeypatch.setattr(Tag, "__hash__", boom)
+    monkeypatch.setattr(Tag, "__eq__", boom)
+    out, _available = _structured_section_from_html(html, "https://example.com/", "History")
+    assert out["section"] == "History"
+    sec = _find_section(BeautifulSoup(html, "html.parser"), "History", "https://example.com/")
+    assert sec is not None
+    assert "Alpha" in sec["text"] and "Gamma" not in sec["text"]

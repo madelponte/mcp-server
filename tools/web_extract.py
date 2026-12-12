@@ -563,21 +563,31 @@ def _section_scope_root(soup: BeautifulSoup, matched):
     )
 
 
+def _is_ancestor(ancestor, node) -> bool:
+    """Identity-based ancestry test.
+
+    bs4's ``Tag.__eq__`` compares whole subtrees and ``Tag.__hash__`` serializes
+    the tag, so ``tag in node.parents`` / ``set(tag.parents)`` cost O(subtree)
+    per comparison and make section walks over large pages effectively hang.
+    """
+    return any(p is ancestor for p in node.parents)
+
+
 def _in_scope(node, scope, soup: BeautifulSoup) -> bool:
-    return scope is soup or node is scope or scope in node.parents
+    return scope is soup or node is scope or _is_ancestor(scope, node)
 
 
 def _is_section_noise(node, matched) -> bool:
     """True when ``node`` sits inside chrome (nav/aside/footer/...) that ``matched`` is not inside."""
-    matched_parents = set(matched.parents)
+    matched_parents = {id(p) for p in matched.parents}
     cur = node
     while cur is not None:
         name = getattr(cur, "name", None)
-        if name in _SECTION_NOISE_TAGS and cur not in matched_parents:
+        if name in _SECTION_NOISE_TAGS and id(cur) not in matched_parents:
             return True
         if (
             name in ("header", "footer")
-            and cur not in matched_parents
+            and id(cur) not in matched_parents
             and cur.find_parent(["article", "main"]) is None
         ):
             return True
@@ -1169,7 +1179,7 @@ def _find_section(
                 collected.append(joined)
 
         for node in matched.next_elements:
-            if matched in node.parents:
+            if _is_ancestor(matched, node):
                 continue
             if isinstance(node, Tag):
                 if not _in_scope(node, scope, soup):

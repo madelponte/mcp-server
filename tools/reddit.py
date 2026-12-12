@@ -115,6 +115,13 @@ _REDDIT_CONTENT_HOSTS = frozenset({
     "amp.reddit.com",
 })
 
+# Post shortlink hosts: https://redd.it/<id> 301s to www.reddit.com/comments/<id>,
+# whose HTML is a bot challenge. fetch_page expands these to the canonical post
+# URL and sends them through the Reddit source chain instead of a browser. Media
+# hosts (i.redd.it, v.redd.it) are ordinary files and are not included.
+_REDDIT_SHORTLINK_HOSTS = frozenset({"redd.it", "www.redd.it"})
+_REDDIT_SHORTLINK_PATH_RE = re.compile(r"^/(?P<id>[a-z0-9]{1,13})/?$", re.I)
+
 # Reddit announced RSS would end on 2026-11-13 but kept serving it past that
 # date, so RSS is gated on observed failures rather than the calendar: a
 # response that is no longer a feed at all (HTML, an empty 403, HTTP 410) marks
@@ -229,6 +236,28 @@ def is_reddit_url(url: str) -> bool:
     # look-alikes like `notreddit.com` and documentation hosts such as
     # `developers.reddit.com`, which are normal pages, not Reddit content.
     return (p.hostname or "").lower() in _REDDIT_CONTENT_HOSTS
+
+
+def is_reddit_shortlink(url: str) -> bool:
+    """Whether a URL is on a Reddit post shortlink host (redd.it)."""
+    try:
+        return (urlparse(url).hostname or "").lower() in _REDDIT_SHORTLINK_HOSTS
+    except Exception:
+        return False
+
+
+def expand_reddit_shortlink(url: str) -> str | None:
+    """Map ``https://redd.it/<id>`` to its canonical post URL, else None.
+
+    Done locally rather than by following the redirect: the redirect target is
+    www.reddit.com HTML, which only serves a bot challenge.
+    """
+    if not is_reddit_shortlink(url):
+        return None
+    match = _REDDIT_SHORTLINK_PATH_RE.match(urlparse(url).path or "")
+    if not match:
+        return None
+    return f"https://www.reddit.com/comments/{match.group('id').lower()}/"
 
 
 def _reddit_rss_available() -> bool:

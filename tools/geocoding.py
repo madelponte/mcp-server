@@ -792,37 +792,89 @@ async def _overpass(query_ql: str) -> list[dict]:
                 failures.append(f"{endpoint_name}: {_backend_error(exc, endpoint)}")
                 continue
 
-            if resp.status_code in (429, 502, 503, 504):
-                failures.append(f"{endpoint_name}: HTTP {resp.status_code}")
-                continue
-            if resp.status_code >= 400:
+            if resp.status_code == 400:
+                # A syntax error in our query fails the same way on every
+                # mirror, so report it instead of retrying elsewhere.
                 raise ToolError(
-                    f"Overpass error (HTTP {resp.status_code}): {resp.text[:200]}"
+                    f"Overpass error (HTTP 400): {_overpass_error_text(resp)}"
                 )
+            if resp.status_code >= 400:
+                # 429/5xx overload, but also per-instance refusals seen on
+                # public mirrors: 403/500 "white-listed usages only", 406 for
+                # stock user agents. Another endpoint may still serve us.
+                failures.append(
+                    f"{endpoint_name}: HTTP {resp.status_code} "
+                    f"{_overpass_error_text(resp)}".rstrip()
+                )
+                continue
+            try:
+                elements = _overpass_elements(resp)
+            except _OverpassQueryError as exc:
+                raise ToolError(f"Overpass reported an error: {exc}")
+            except _OverpassEndpointError as exc:
+                failures.append(f"{endpoint_name}: {exc}")
+                continue
             break
         else:
             summary = "; ".join(failures)
             raise ToolError(
-                "All configured Overpass endpoints were unavailable or rate-limited"
+                "All configured Overpass endpoints failed"
                 + (f": {summary}" if summary else ".")
             )
 
+    _cache.set(cache_key, elements)
+    return elements
+
+
+class _OverpassEndpointError(Exception):
+    """This endpoint can't answer (banned, broken database, bad payload); try another."""
+
+
+class _OverpassQueryError(Exception):
+    """The query itself failed (e.g. server-side timeout or memory limit)."""
+
+
+def _overpass_error_text(resp: httpx.Response, limit: int = 200) -> str:
+    """A compact, tag-stripped excerpt of an Overpass error body."""
+    text = re.sub(r"<[^>]+>", " ", resp.text or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    # Overpass XHTML errors open with an ODbL boilerplate sentence.
+    marker = text.lower().find("error:")
+    if marker > 0:
+        text = text[marker:]
+    return text[:limit]
+
+
+def _overpass_elements(resp: httpx.Response) -> list:
+    """Parse a 2xx Overpass response, classifying failures.
+
+    Public instances report several endpoint-level failures with HTTP 200:
+    overpass-api.de's ban notice is JSON ``{"error": ...}`` with no
+    ``elements`` (returning ``[]`` there would masquerade as "no places
+    found" and be cached for a day), and a mirror with a broken database answers
+    with an XHTML ``runtime error`` page. Both mean "try the next endpoint".
+    """
     try:
         data = resp.json()
     except ValueError:
-        # Overpass emits plain-text error pages for malformed queries.
-        raise ToolError(f"Overpass returned a non-JSON response: {resp.text[:200]}")
+        raise _OverpassEndpointError(
+            f"non-JSON response: {_overpass_error_text(resp)}"
+        )
     if not isinstance(data, dict):
-        raise ToolError("Overpass returned an unexpected JSON response shape.")
-
+        raise _OverpassEndpointError("unexpected JSON response shape")
+    error = data.get("error")
+    if error:
+        raise _OverpassEndpointError(f"refused: {str(error)[:200]}")
     remark = data.get("remark", "")
-    if remark and "error" in remark.lower():
-        raise ToolError(f"Overpass reported an error: {remark.strip()}")
-
-    elements = data.get("elements", [])
+    if isinstance(remark, str) and "error" in remark.lower():
+        # Runtime limits (timeout/out of memory) reported alongside partial
+        # data; the same query would hit the same limit on a mirror.
+        raise _OverpassQueryError(remark.strip())
+    if "elements" not in data:
+        raise _OverpassEndpointError("response has no `elements`")
+    elements = data["elements"]
     if not isinstance(elements, list):
-        raise ToolError("Overpass returned a non-list `elements` value.")
-    _cache.set(cache_key, elements)
+        raise _OverpassEndpointError("non-list `elements` value")
     return elements
 
 

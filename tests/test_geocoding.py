@@ -888,3 +888,65 @@ def test_geocoding_edge_cases_haversine_zero_coords_nearby_towns_and_osm_precede
     )
     assert called == [("W", "12345")]
     assert out["place"]["name"] == "Target Way"
+
+
+def _two_endpoints(monkeypatch):
+    monkeypatch.setattr(geo.cfg, "overpass_url", "https://primary.test/interpreter")
+    monkeypatch.setattr(geo.cfg, "overpass_fallback_urls", "https://fallback.test/interpreter")
+
+
+@pytest.mark.parametrize("primary", [
+    # overpass-api.de's permanent ban: HTTP 200, JSON error, no elements.
+    lambda: httpx.Response(200, json={"error": "Your queries are permanently banned from overpass-api.de."}),
+    # Mirror with a broken database: HTTP 200 XHTML runtime error.
+    lambda: httpx.Response(200, text="<html><body><p>The data included in this document is from www.openstreetmap.org.</p><p><strong>Error</strong>: runtime error: open64: 2 No such file or directory /opt/osm/db//osm3s_osm_base</p></body></html>"),
+    # Whitelist-only mirrors and stock-UA refusals.
+    lambda: httpx.Response(403, text="This service is only available to white-listed usages"),
+    lambda: httpx.Response(500, text="This service is only available to white-listed usages"),
+    lambda: httpx.Response(406, text="<html>Not Acceptable</html>"),
+])
+def test_overpass_endpoint_refusals_fail_over(monkeypatch, patch_httpx, primary):
+    _no_throttle(monkeypatch)
+    _fresh_cache(monkeypatch)
+    _two_endpoints(monkeypatch)
+    hosts = []
+
+    def handler(req):
+        hosts.append(req.url.host)
+        if req.url.host == "primary.test":
+            return primary()
+        return httpx.Response(200, json={"elements": [{"type": "node"}]})
+
+    patch_httpx(handler)
+    assert run(_overpass("[out:json];node;out;")) == [{"type": "node"}]
+    assert hosts == ["primary.test", "fallback.test"]
+
+
+def test_overpass_ban_on_every_endpoint_is_an_error_not_empty(monkeypatch, patch_httpx):
+    """A ban notice must never be returned (and cached) as zero results."""
+    _no_throttle(monkeypatch)
+    _fresh_cache(monkeypatch)
+    _two_endpoints(monkeypatch)
+    patch_httpx(lambda req: httpx.Response(200, json={"error": "Your queries are permanently banned"}))
+    with pytest.raises(ToolError) as exc:
+        run(_overpass("[out:json];node;out;"))
+    message = str(exc.value)
+    assert "primary.test: refused: Your queries are permanently banned" in message
+    assert "fallback.test" in message
+    assert geo._cache.get("overpass\x00[out:json];node;out;") is None
+
+
+def test_overpass_query_errors_do_not_fail_over(monkeypatch, patch_httpx):
+    _no_throttle(monkeypatch)
+    _fresh_cache(monkeypatch)
+    _two_endpoints(monkeypatch)
+    hosts = []
+
+    def handler(req):
+        hosts.append(req.url.host)
+        return httpx.Response(400, text="<p><strong>Error</strong>: line 1: parse error</p>")
+
+    patch_httpx(handler)
+    with pytest.raises(ToolError, match="HTTP 400"):
+        run(_overpass("bad"))
+    assert hosts == ["primary.test"]

@@ -35,7 +35,7 @@ from bs4 import BeautifulSoup
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from config import web_search_settings as cfg, server_settings, youtube_settings
 from .output_schemas import FETCH_PAGE_OUTPUT_SCHEMA
@@ -45,6 +45,8 @@ from .youtube_transcript import is_youtube_video_url, fetch_transcript
 from .reddit import (
     RedditPostDeletedError,
     acquire_reddit,
+    expand_reddit_shortlink,
+    is_reddit_shortlink,
     is_reddit_url,
     reddit_notes,
     reddit_query_text,
@@ -856,17 +858,24 @@ async def _fetch_reddit_payload(
     max_matches: int,
     context_lines: int,
     include_match_toc: bool,
+    reddit_url: str | None = None,
 ) -> dict:
-    """Acquire and format a Reddit post or listing payload."""
+    """Acquire and format a Reddit post or listing payload.
+
+    ``reddit_url`` is the canonical Reddit URL to acquire when it differs from
+    the caller's ``url`` (an expanded redd.it shortlink); ``url`` stays the
+    reported ``original_url``.
+    """
+    target = reddit_url or url
     try:
-        fetched, compact, reddit_source, reddit_trace = await acquire_reddit(url)
+        fetched, compact, reddit_source, reddit_trace = await acquire_reddit(target)
     except RedditPostDeletedError as exc:
         raise ToolError(f"{url}: {exc}")
     except Exception as exc:
         detail = _redact_backend_secrets(exc, cfg.reddit_client_secret)
         raise ToolError(f"Fetch failed for {url}: {detail}")
 
-    source_url = reddit_source_url(url, reddit_source, fetched)
+    source_url = reddit_source_url(target, reddit_source, fetched)
     status = fetched.get("status")
     ctype = (fetched.get("content_type") or "").lower()
     payload = {
@@ -1247,6 +1256,25 @@ async def _fetch_one(
 
     section = (section or "").strip() or None
 
+    if is_reddit_shortlink(url):
+        expanded = expand_reddit_shortlink(url)
+        if expanded is None:
+            # Never fall through to the browser: the redirect target is
+            # www.reddit.com HTML, which only serves a bot challenge.
+            raise ToolError(
+                f"Unsupported Reddit shortlink {url}: expected "
+                "https://redd.it/<post id>. Pass the full reddit.com post URL instead."
+            )
+        return await _fetch_reddit_payload(
+            url,
+            query=query,
+            offset=offset,
+            max_matches=resolved_max_matches,
+            context_lines=resolved_context_lines,
+            include_match_toc=include_match_toc,
+            reddit_url=expanded,
+        )
+
     if is_reddit_url(url):
         return await _fetch_reddit_payload(
             url,
@@ -1482,7 +1510,12 @@ def register(mcp: FastMCP) -> None:
             ),
         ] = None,
         include_match_toc: bool = False,
-        offset: int | None = None,
+        # Pydantic's lax mode coerces JSON true/false to 1/0 before the body
+        # runs, so drop booleans at validation time (they mean "no offset").
+        offset: Annotated[
+            int | None,
+            BeforeValidator(lambda v: None if isinstance(v, bool) else v),
+        ] = None,
     ) -> ToolResult:
         """Fetch one web page / YouTube transcript. The model-facing guidance
         lives in the @mcp.tool(description=...) above.

@@ -2071,3 +2071,54 @@ def test_reddit_edge_cases_anchor_escape_auth_unquote_and_created_utc(monkeypatc
     assert seen_auth and seen_auth[0] and seen_auth[0].startswith("Basic ")
     assert compact["items"][0]["title"] == "Good ts"
     assert len(compact["items"]) == 3
+
+
+def test_fetch_page_bool_offset_through_tool_run(monkeypatch, server):
+    """#41 via the real MCP argument path: pydantic's lax mode would coerce JSON
+    `true` to 1 before the function body's isinstance(bool) guard ever ran."""
+    _patch_fetch(monkeypatch, _fetched(text="<html><body><article><p>ABCDEF</p></article></body></html>"))
+    tool = run(server.get_tool("fetch_page"))
+    for value in (True, False):
+        result = run(tool.run({"url": "https://example.com/p", "offset": value}))
+        assert result.structured_content["content"].startswith("ABCDEF")
+        assert "offset" not in result.structured_content
+    result = run(tool.run({"url": "https://example.com/p", "offset": 2}))
+    assert result.structured_content["content"].startswith("CDEF")
+
+
+@pytest.mark.parametrize("short", [
+    "https://redd.it/ABC",
+    "https://redd.it/abc/",
+    "http://www.redd.it/abc?utm_source=share",
+])
+def test_reddit_shortlink_routes_through_reddit_chain(monkeypatch, tool_fns, patch_httpx, short):
+    """redd.it/<id> 301s to www.reddit.com HTML (a bot challenge), so it must be
+    expanded locally and served by the Reddit source chain, never the browser."""
+    async def no_browser(url):
+        raise AssertionError(f"redd.it shortlink reached page acquisition: {url}")
+
+    monkeypatch.setattr(fp, "_acquire_page", no_browser)
+    monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(0, 0))
+    requests = _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": [_archive_post()]},
+        "/comments/tree": {"data": _archive_tree(1)},
+    })
+    out = json.loads(run(tool_fns["fetch_page"](url=short)))
+    assert out["original_url"] == short
+    assert out["via"] == "arctic_shift"
+    assert json.loads(out["content"])["post"]["title"]
+    assert any("ids=abc" in str(r.url) for r in requests)
+
+
+@pytest.mark.parametrize("bad", [
+    "https://redd.it/",
+    "https://redd.it/abc/def",
+    "https://redd.it/r/python",
+])
+def test_reddit_shortlink_without_post_id_is_an_error(monkeypatch, tool_fns, bad):
+    async def no_browser(url):
+        raise AssertionError(f"redd.it shortlink reached page acquisition: {url}")
+
+    monkeypatch.setattr(fp, "_acquire_page", no_browser)
+    with pytest.raises(ToolError, match="Unsupported Reddit shortlink"):
+        run(tool_fns["fetch_page"](url=bad))

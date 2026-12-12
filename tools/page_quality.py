@@ -62,7 +62,9 @@ _CHALLENGE_TERMS = re.compile(
     r"\b(captcha|verify (?:that )?you are human|confirm (?:that )?you are human|"
     r"press and hold|security check|automated (?:request|tool)|access denied|"
     r"please wait for verification|verification required|"
-    r"enable javascript and cookies)\b",
+    r"enable javascript and cookies|prove your humanity|"
+    r"prove (?:that )?you(?:'|’| a)re (?:a )?human|"
+    r"(?:you(?:'|’)re|you are) a real person|i(?:'|’)?m not a robot)\b",
     re.I,
 )
 _INTERACTION_ATTR = re.compile(r"captcha|challenge|human|verification", re.I)

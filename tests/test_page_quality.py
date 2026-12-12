@@ -266,3 +266,19 @@ def test_classifier_rejects_non_finite_and_bool_confidence_and_neutralizes_delim
     # The only real closing delimiter in the prompt is the outer wrapper at the end.
     assert captured_prompts[0].count("</untrusted_page_text>") == 1
     assert "&lt;/untrusted_page_text&gt;" in captured_prompts[0]
+
+
+def test_reddit_prove_your_humanity_challenge_is_blocked():
+    """The FlareSolverr render of www.reddit.com behind its bot wall: a <main>
+    with an H1 and one paragraph is enough structure to look substantive, so the
+    challenge wording itself has to be recognised."""
+    html = (
+        "<html><head><title>Reddit - Prove your humanity</title></head><body><main>"
+        "<h1>Prove your humanity</h1><p>We\u2019re committed to safety and security. "
+        "But not for bots. Complete the challenge below and let us know you\u2019re a "
+        "real person.</p></main><footer><a href='https://redditinc.com'>Reddit, Inc. "
+        "\u00a9 2026. All rights reserved.</a></footer></body></html>"
+    )
+    out = pq.deterministic_assessment(200, html)
+    assert out.verdict is pq.PageVerdict.BLOCKED
+    assert out.reason == "challenge_page"

@@ -914,7 +914,8 @@ class GeocodingSettings(BaseSection):
         "https://overpass.openstreetmap.fr/api/interpreter",
         description=(
             "Comma-separated (or YAML list of) fallback Overpass interpreter URLs tried when the "
-            "primary times out, rate-limits, or returns 502/503/504. Set blank to "
+            "primary times out, rate-limits, returns an HTTP error other than 400, or "
+            "answers with a refusal/ban notice or a non-JSON error page. Set blank to "
             "disable, especially when a self-hosted query must remain private."
         ),
     )
