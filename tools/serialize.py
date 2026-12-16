@@ -31,6 +31,28 @@ def debug_enabled() -> bool:
     return server_settings.debug
 
 
+def clamp_int(
+    value: Any,
+    *,
+    maximum: int,
+    minimum: int = 1,
+    default: int | None = None,
+) -> int:
+    """Clamp a model-supplied integer to ``[minimum, maximum]``.
+
+    ``None``, booleans, and non-integers fall back to ``default`` (or
+    ``maximum`` when omitted), itself capped at ``maximum``.
+    """
+    fallback = maximum if default is None else min(default, maximum)
+    if value is None or isinstance(value, bool):
+        return max(minimum, fallback)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return max(minimum, fallback)
+    return max(minimum, min(parsed, maximum))
+
+
 def _replace_nonfinite(value: Any) -> Any:
     """Replace NaN/Infinity recursively so every emitted payload is valid JSON."""
     if isinstance(value, float) and not math.isfinite(value):

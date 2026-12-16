@@ -37,7 +37,7 @@ from pydantic import Field
 from config import stock_settings as cfg
 from .cache import TTLCache
 from .output_schemas import COMPANY_DATA_OUTPUT_SCHEMA
-from .serialize import log_call, structured_result
+from .serialize import clamp_int, log_call, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
 
 log = logging.getLogger(__name__)
@@ -131,22 +131,8 @@ def _retrieval_error(what: str, symbol: str, errors: list[str]) -> str:
 
 
 def _clamp_amount(requested: int | None, maximum: int) -> int:
-    """Resolve a model-requested range/count against its configured maximum.
-
-    ``None`` (the model didn't ask) yields ``maximum``, preserving the old
-    fixed-amount behavior. Otherwise the value is clamped to ``[1, maximum]`` so
-    the model can dial the amount down but never request more than the cap — the
-    guard that keeps an oversized response from overwhelming its context window.
-    """
-    if requested is None:
-        return maximum
-    try:
-        requested = int(requested)
-    except (TypeError, ValueError):
-        return maximum
-    if requested < 1:
-        return 1
-    return min(requested, maximum)
+    """Resolve a model-requested range/count against its configured maximum."""
+    return clamp_int(requested, maximum=maximum, minimum=1)
 
 
 def _decode_json_array_string(value: str) -> list | None:
@@ -167,7 +153,66 @@ def _decode_json_array_string(value: str) -> list | None:
     return decoded if isinstance(decoded, list) else None
 
 
-def _coerce_string_list(value: list[str] | str | None) -> list[str]:
+def _price_change(
+    price: float | None, prev_close: float | None
+) -> tuple[float | None, float | None]:
+    """Return rounded ``(change, change_percent)`` from current and prior close."""
+    if price is None or prev_close is None:
+        return None, None
+    change = price - prev_close
+    change_pct = (change / prev_close) * 100 if prev_close else None
+    return (
+        round(change, 4),
+        round(change_pct, 4) if change_pct is not None else None,
+    )
+
+
+def _build_insider_payload(
+    provider: str,
+    symbol: str,
+    from_date: str,
+    to_date: str,
+    weeks: int,
+    transactions: list[dict],
+    shares_key: str,
+) -> dict:
+    """Sort insider transactions newest-first and attach aggregate buy/sell summary."""
+    transactions.sort(key=lambda t: t.get("transaction_date") or "", reverse=True)
+    shares_bought = shares_sold = 0
+    buy_count = sell_count = neutral_count = 0
+    for tx in transactions:
+        direction = tx.get("direction")
+        amount = abs(tx.get(shares_key) or 0)
+        if direction == "buy":
+            buy_count += 1
+            shares_bought += amount
+        elif direction == "sell":
+            sell_count += 1
+            shares_sold += amount
+        else:
+            neutral_count += 1
+    return {
+        "provider": provider,
+        "symbol": symbol,
+        "from_date": from_date,
+        "to_date": to_date,
+        "lookback_weeks": weeks,
+        "summary": {
+            "total_transactions": len(transactions),
+            "buy_transactions": buy_count,
+            "sell_transactions": sell_count,
+            "neutral_transactions": neutral_count,
+            "shares_bought": shares_bought,
+            "shares_sold": shares_sold,
+            "net_shares": shares_bought - shares_sold,
+        },
+        "transactions": transactions,
+    }
+
+
+def _coerce_string_list(
+    value: list[str] | str | None, *, strict_strings: bool = False
+) -> list[str]:
     """Accept a real list, comma-separated string, or JSON string array."""
     if value is None:
         return []
@@ -177,12 +222,12 @@ def _coerce_string_list(value: list[str] | str | None) -> list[str]:
             value = decoded
         else:
             value = value.strip()
-        if isinstance(value, str):
-            parts = value.split(",")
-        else:
-            parts = value
+        parts: list[Any] = value.split(",") if isinstance(value, str) else value
     else:
         parts = value
+
+    if strict_strings and not all(isinstance(item, str) for item in parts):
+        raise TypeError("expected string entries")
 
     out: list[str] = []
     seen: set[str] = set()
@@ -414,27 +459,35 @@ def _resolve_provider(requested: str, *, for_financials: bool = False) -> str:
 #                       PROVIDER: FINNHUB
 # ===================================================================
 
+_FINNHUB_BASE = "https://finnhub.io/api/v1"
+
+
 def _finnhub_require_key() -> str:
     if not cfg.finnhub_api_key:
         raise RuntimeError("Finnhub API key not configured.")
     return cfg.finnhub_api_key
 
 
+def _finnhub_get(path: str, params: dict | None = None) -> Any:
+    """GET a Finnhub ``/api/v1`` endpoint with the API token injected."""
+    merged = dict(params or {})
+    merged["token"] = _finnhub_require_key()
+    return _http_get_json(f"{_FINNHUB_BASE}/{path}", merged)
+
+
 def _finnhub_quote(symbol: str) -> dict | None:
-    token = _finnhub_require_key()
-    data = _http_get_json("https://finnhub.io/api/v1/quote", {"symbol": symbol, "token": token})
+    data = _finnhub_get("quote", {"symbol": symbol})
     if not data or all(v in (0, None) for v in (data.get("c"), data.get("o"), data.get("h"))):
         return None
     current = _safe_float(data.get("c"))
     prev_close = _safe_float(data.get("pc"))
-    change = (current - prev_close) if (current is not None and prev_close is not None) else None
-    change_pct = ((change / prev_close) * 100) if (change is not None and prev_close) else None
+    change, change_pct = _price_change(current, prev_close)
     return {
         "provider": "finnhub",
         "symbol": symbol,
         "price": current,
-        "change": round(change, 4) if change is not None else None,
-        "change_percent": round(change_pct, 4) if change_pct is not None else None,
+        "change": change,
+        "change_percent": change_pct,
         "open": _safe_float(data.get("o")),
         "high": _safe_float(data.get("h")),
         "low": _safe_float(data.get("l")),
@@ -444,19 +497,13 @@ def _finnhub_quote(symbol: str) -> dict | None:
 
 
 def _finnhub_profile(symbol: str) -> dict | None:
-    token = _finnhub_require_key()
-    profile = _http_get_json(
-        "https://finnhub.io/api/v1/stock/profile2", {"symbol": symbol, "token": token}
-    )
+    profile = _finnhub_get("stock/profile2", {"symbol": symbol})
     if not profile:
         return None
 
     metrics = {}
     try:
-        metrics_data = _http_get_json(
-            "https://finnhub.io/api/v1/stock/metric",
-            {"symbol": symbol, "metric": "all", "token": token},
-        )
+        metrics_data = _finnhub_get("stock/metric", {"symbol": symbol, "metric": "all"})
         metrics = (metrics_data or {}).get("metric") or {}
     except Exception:
         metrics = {}
@@ -501,12 +548,8 @@ def _finnhub_profile(symbol: str) -> dict | None:
 
 
 def _finnhub_financials(symbol: str, statement: str, period: str, limit: int) -> dict | None:
-    token = _finnhub_require_key()
     freq = "annual" if period == "annual" else "quarterly"
-    data = _http_get_json(
-        "https://finnhub.io/api/v1/stock/financials-reported",
-        {"symbol": symbol, "freq": freq, "token": token},
-    )
+    data = _finnhub_get("stock/financials-reported", {"symbol": symbol, "freq": freq})
     if not data or not data.get("data"):
         return None
 
@@ -534,10 +577,7 @@ def _finnhub_financials(symbol: str, statement: str, period: str, limit: int) ->
 
 
 def _finnhub_earnings(symbol: str, limit: int) -> dict | None:
-    token = _finnhub_require_key()
-    data = _http_get_json(
-        "https://finnhub.io/api/v1/stock/earnings", {"symbol": symbol, "token": token}
-    )
+    data = _finnhub_get("stock/earnings", {"symbol": symbol})
     if not isinstance(data, list) or not data:
         return None
 
@@ -561,14 +601,10 @@ def _finnhub_earnings(symbol: str, limit: int) -> dict | None:
 
 
 def _finnhub_news(symbol: str, limit: int, days: int = 7) -> dict | None:
-    token = _finnhub_require_key()
     today = date.today()
     from_date = (today - timedelta(days=days)).isoformat()
     to_date = today.isoformat()
-    data = _http_get_json(
-        "https://finnhub.io/api/v1/company-news",
-        {"symbol": symbol, "from": from_date, "to": to_date, "token": token},
-    )
+    data = _finnhub_get("company-news", {"symbol": symbol, "from": from_date, "to": to_date})
     if not isinstance(data, list) or not data:
         return None
 
@@ -613,34 +649,21 @@ _INSIDER_TX_CODES = {
 
 
 def _finnhub_insider_transactions(symbol: str, weeks: int) -> dict | None:
-    token = _finnhub_require_key()
     today = date.today()
     from_date = (today - timedelta(weeks=weeks)).isoformat()
     to_date = today.isoformat()
-    data = _http_get_json(
-        "https://finnhub.io/api/v1/stock/insider-transactions",
-        {"symbol": symbol, "from": from_date, "to": to_date, "token": token},
+    data = _finnhub_get(
+        "stock/insider-transactions",
+        {"symbol": symbol, "from": from_date, "to": to_date},
     )
     rows = (data or {}).get("data")
     if not rows:
         return None
 
     transactions = []
-    shares_bought = shares_sold = 0
-    buy_count = sell_count = neutral_count = 0
     for row in rows:
         change = _safe_int(row.get("change")) or 0
-        if change > 0:
-            direction = "buy"
-            buy_count += 1
-            shares_bought += change
-        elif change < 0:
-            direction = "sell"
-            sell_count += 1
-            shares_sold += -change
-        else:
-            direction = "neutral"
-            neutral_count += 1
+        direction = "buy" if change > 0 else ("sell" if change < 0 else "neutral")
         code = row.get("transactionCode")
         transactions.append({
             "name": row.get("name"),
@@ -654,26 +677,9 @@ def _finnhub_insider_transactions(symbol: str, weeks: int) -> dict | None:
             "price": _safe_float(row.get("transactionPrice")),
         })
 
-    # Most recent transactions first.
-    transactions.sort(key=lambda t: t.get("transaction_date") or "", reverse=True)
-
-    return {
-        "provider": "finnhub",
-        "symbol": symbol,
-        "from_date": from_date,
-        "to_date": to_date,
-        "lookback_weeks": weeks,
-        "summary": {
-            "total_transactions": len(transactions),
-            "buy_transactions": buy_count,
-            "sell_transactions": sell_count,
-            "neutral_transactions": neutral_count,
-            "shares_bought": shares_bought,
-            "shares_sold": shares_sold,
-            "net_shares": shares_bought - shares_sold,
-        },
-        "transactions": transactions,
-    }
+    return _build_insider_payload(
+        "finnhub", symbol, from_date, to_date, weeks, transactions, "share_change"
+    )
 
 
 def _finnhub_peers(symbol: str, limit: int) -> dict | None:
@@ -684,10 +690,7 @@ def _finnhub_peers(symbol: str, limit: int) -> dict | None:
     back to ``get_company_data`` as a list to pull each peer's metrics and
     compute its own relative-valuation comparison from the raw numbers.
     """
-    token = _finnhub_require_key()
-    data = _http_get_json(
-        "https://finnhub.io/api/v1/stock/peers", {"symbol": symbol, "token": token}
-    )
+    data = _finnhub_get("stock/peers", {"symbol": symbol})
     if not data or not isinstance(data, list):
         return None
     upper = symbol.upper()
@@ -719,8 +722,7 @@ def _finnhub_peers(symbol: str, limit: int) -> dict | None:
 
 def _finnhub_search(query: str, limit: int) -> list[dict]:
     """Look up tickers by company name via Finnhub's symbol search."""
-    token = _finnhub_require_key()
-    data = _http_get_json("https://finnhub.io/api/v1/search", {"q": query, "token": token})
+    data = _finnhub_get("search", {"q": query})
     raw_items = [item for item in (data.get("result") or []) if isinstance(item, dict)]
     target = query.strip().upper()
     if target:
@@ -817,15 +819,14 @@ def _yfinance_quote(symbol: str) -> dict | None:
     if price is None and prev_close is None:
         return None
 
-    change = (price - prev_close) if (price is not None and prev_close is not None) else None
-    change_pct = ((change / prev_close) * 100) if (change is not None and prev_close) else None
+    change, change_pct = _price_change(price, prev_close)
 
     return {
         "provider": "yfinance",
         "symbol": symbol,
         "price": price,
-        "change": round(change, 4) if change is not None else None,
-        "change_percent": round(change_pct, 4) if change_pct is not None else None,
+        "change": change,
+        "change_percent": change_pct,
         "open": open_,
         "high": high,
         "low": low,
@@ -926,13 +927,8 @@ def _yfinance_financials(symbol: str, statement: str, period: str, limit: int) -
         data_dict: dict[str, Any] = {}
         for row_label in df.index:
             val = df.at[row_label, col]
-            if val is None:
+            if _is_missing(val):
                 continue
-            try:
-                if val != val:  # NaN check
-                    continue
-            except Exception:
-                pass
             try:
                 data_dict[str(row_label)] = float(val)
             except (TypeError, ValueError):
@@ -1054,8 +1050,6 @@ def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
     to_date = today.isoformat()
 
     transactions = []
-    shares_bought = shares_sold = 0
-    buy_count = sell_count = neutral_count = 0
     for _, row in df.iterrows():
         tx_date = _safe_date_str(row.get("Start Date"))
         # Filter to the requested lookback window when a date is available.
@@ -1068,15 +1062,10 @@ def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
         shares = _safe_int(row.get("Shares")) or 0
         if "sale" in text or "sell" in text:
             direction = "sell"
-            sell_count += 1
-            shares_sold += shares
         elif "purchase" in text or "buy" in text:
             direction = "buy"
-            buy_count += 1
-            shares_bought += shares
         else:
             direction = "neutral"
-            neutral_count += 1
 
         transactions.append({
             "name": _safe_str(row.get("Insider")),
@@ -1091,25 +1080,9 @@ def _yfinance_insider_transactions(symbol: str, weeks: int) -> dict | None:
     if not transactions:
         return None
 
-    transactions.sort(key=lambda t: t.get("transaction_date") or "", reverse=True)
-
-    return {
-        "provider": "yfinance",
-        "symbol": symbol,
-        "from_date": from_date,
-        "to_date": to_date,
-        "lookback_weeks": weeks,
-        "summary": {
-            "total_transactions": len(transactions),
-            "buy_transactions": buy_count,
-            "sell_transactions": sell_count,
-            "neutral_transactions": neutral_count,
-            "shares_bought": shares_bought,
-            "shares_sold": shares_sold,
-            "net_shares": shares_bought - shares_sold,
-        },
-        "transactions": transactions,
-    }
+    return _build_insider_payload(
+        "yfinance", symbol, from_date, to_date, weeks, transactions, "shares"
+    )
 
 
 # Approximate calendar days each interval's bar spans, used to size the fetch
@@ -1169,13 +1142,6 @@ def _yfinance_history(symbol: str, bars: int, interval: str = "1d") -> dict | No
         "count": len(rows),
         "bars": rows,
     }
-
-
-def _yfinance_peers(symbol: str, limit: int) -> None:
-    """No-op peers fallback: yfinance exposes no peer/competitor endpoint, so
-    the 'peers' section is Finnhub-only. Present so `_fetch_section` has a
-    yf_fn to route to when Finnhub is unkeyed (it returns None → "no data")."""
-    return None
 
 
 @_cache_yfinance("dividends")
@@ -1606,13 +1572,15 @@ def _fetch_section(provider: str, primary: dict, yf_fn, args: tuple) -> tuple[di
     """Run the provider's fetcher for one section, then fall back to yfinance.
 
     ``primary`` maps a concrete provider name to its fetcher. If the resolved
-    provider has no entry (e.g. FMP for news/insiders), yfinance handles it —
-    mirroring the original tools' ``else: yfinance`` branch. Returns
-    ``(result_or_None, errors)``; ``errors`` keeps the per-provider detail.
+    provider has no entry (e.g. FMP for news/insiders), ``yf_fn`` handles it
+    (or returns ``(None, [])`` when the section has no yfinance implementation,
+    such as ``peers``). Returns ``(result_or_None, errors)``.
     """
     errors: list[str] = []
     fn = primary.get(provider)
     if fn is None:
+        if yf_fn is None:
+            return None, []
         fn = yf_fn
         provider = "yfinance"
 
@@ -1622,7 +1590,12 @@ def _fetch_section(provider: str, primary: dict, yf_fn, args: tuple) -> tuple[di
     except Exception as e:
         errors.append(_provider_error(provider, e))
 
-    if (not result) and cfg.prefer_yfinance_fallback and provider != "yfinance":
+    if (
+        not result
+        and yf_fn is not None
+        and cfg.prefer_yfinance_fallback
+        and provider != "yfinance"
+    ):
         try:
             result = yf_fn(*args)
         except Exception as e:
@@ -1631,112 +1604,66 @@ def _fetch_section(provider: str, primary: dict, yf_fn, args: tuple) -> tuple[di
     return result, errors
 
 
-# Section fetchers share a uniform (symbol, opts) signature so the dispatch loop
-# can call any of them the same way. `opts` carries the per-call knobs the model
-# chose, already clamped to their configured maximums by `_gather_sections`: the
-# financials `statement`/`period`, and the resolved amount for each section.
+def _make_section_fetcher(
+    primary: dict,
+    yf_fn,
+    opt_keys: tuple[str, ...] = (),
+    *,
+    for_financials: bool = False,
+    postprocess=None,
+):
+    """Build a uniform ``(symbol, opts) -> (result, errors)`` section dispatcher."""
+    def _run(symbol: str, opts: dict):
+        provider = _resolve_provider(
+            cfg.financials_provider if for_financials else cfg.default_provider,
+            for_financials=for_financials,
+        )
+        args = (symbol, *(opts[k] for k in opt_keys))
+        result, errors = _fetch_section(provider, primary, yf_fn, args)
+        if postprocess is not None:
+            result = postprocess(result, opts)
+        return result, errors
 
-def _section_quote(symbol: str, opts: dict):
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {"finnhub": _finnhub_quote, "yfinance": _yfinance_quote, "fmp": _fmp_quote},
-        _yfinance_quote, (symbol,),
-    )
-
-
-def _section_profile(symbol: str, opts: dict):
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {"finnhub": _finnhub_profile, "yfinance": _yfinance_profile, "fmp": _fmp_profile},
-        _yfinance_profile, (symbol,),
-    )
-
-
-def _section_financials(symbol: str, opts: dict):
-    result, errors = _fetch_section(
-        _resolve_provider(cfg.financials_provider, for_financials=True),
-        {"fmp": _fmp_financials, "yfinance": _yfinance_financials, "finnhub": _finnhub_financials},
-        _yfinance_financials,
-        (symbol, opts["statement"], opts["period"], opts["financial_periods"]),
-    )
-    return _filter_financials(result, opts["financial_metrics"]), errors
-
-
-def _section_earnings(symbol: str, opts: dict):
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {"finnhub": _finnhub_earnings, "fmp": _fmp_earnings, "yfinance": _yfinance_earnings},
-        _yfinance_earnings, (symbol, opts["earnings_periods"]),
-    )
-
-
-def _section_news(symbol: str, opts: dict):
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {"finnhub": _finnhub_news, "yfinance": _yfinance_news},
-        _yfinance_news, (symbol, opts["news_items"], opts["news_days"]),
-    )
-
-
-def _section_insiders(symbol: str, opts: dict):
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {"finnhub": _finnhub_insider_transactions, "yfinance": _yfinance_insider_transactions},
-        _yfinance_insider_transactions, (symbol, opts["insider_weeks"]),
-    )
-
-
-def _section_history(symbol: str, opts: dict):
-    # Price history is yfinance-only (Finnhub/FMP have no cheap OHLC bars); the
-    # empty primary map routes every resolved provider to the yfinance fetcher.
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {},
-        _yfinance_history, (symbol, opts["history_bars"], opts["history_interval"]),
-    )
-
-
-def _section_peers(symbol: str, opts: dict):
-    # Finnhub-only (yfinance has no peer endpoint). When Finnhub is unkeyed the
-    # resolved provider is yfinance, which routes to the no-op fallback → "no
-    # data available" rather than an error.
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {"finnhub": _finnhub_peers},
-        _yfinance_peers, (symbol, opts["peers"]),
-    )
-
-
-def _section_dividends(symbol: str, opts: dict):
-    # yfinance-only (dividend history is paid on Finnhub/FMP); empty primary map
-    # routes every resolved provider to the yfinance fetcher, like price_history.
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {},
-        _yfinance_dividends, (symbol, opts["dividend_events"]),
-    )
-
-
-def _section_ownership(symbol: str, opts: dict):
-    # yfinance-only, same routing as dividends/price_history.
-    return _fetch_section(
-        _resolve_provider(cfg.default_provider),
-        {},
-        _yfinance_ownership, (symbol, opts["ownership_holders"]),
-    )
+    return _run
 
 
 _SECTION_FETCHERS = {
-    "quote": _section_quote,
-    "profile": _section_profile,
-    "financials": _section_financials,
-    "earnings": _section_earnings,
-    "news": _section_news,
-    "insiders": _section_insiders,
-    "price_history": _section_history,
-    "peers": _section_peers,
-    "dividends": _section_dividends,
-    "ownership": _section_ownership,
+    "quote": _make_section_fetcher(
+        {"finnhub": _finnhub_quote, "yfinance": _yfinance_quote, "fmp": _fmp_quote},
+        _yfinance_quote,
+    ),
+    "profile": _make_section_fetcher(
+        {"finnhub": _finnhub_profile, "yfinance": _yfinance_profile, "fmp": _fmp_profile},
+        _yfinance_profile,
+    ),
+    "financials": _make_section_fetcher(
+        {"fmp": _fmp_financials, "yfinance": _yfinance_financials, "finnhub": _finnhub_financials},
+        _yfinance_financials,
+        ("statement", "period", "financial_periods"),
+        for_financials=True,
+        postprocess=lambda res, opts: _filter_financials(res, opts["financial_metrics"]),
+    ),
+    "earnings": _make_section_fetcher(
+        {"finnhub": _finnhub_earnings, "fmp": _fmp_earnings, "yfinance": _yfinance_earnings},
+        _yfinance_earnings,
+        ("earnings_periods",),
+    ),
+    "news": _make_section_fetcher(
+        {"finnhub": _finnhub_news, "yfinance": _yfinance_news},
+        _yfinance_news,
+        ("news_items", "news_days"),
+    ),
+    "insiders": _make_section_fetcher(
+        {"finnhub": _finnhub_insider_transactions, "yfinance": _yfinance_insider_transactions},
+        _yfinance_insider_transactions,
+        ("insider_weeks",),
+    ),
+    "price_history": _make_section_fetcher(
+        {}, _yfinance_history, ("history_bars", "history_interval")
+    ),
+    "peers": _make_section_fetcher({"finnhub": _finnhub_peers}, None, ("peers",)),
+    "dividends": _make_section_fetcher({}, _yfinance_dividends, ("dividend_events",)),
+    "ownership": _make_section_fetcher({}, _yfinance_ownership, ("ownership_holders",)),
 }
 
 
@@ -1826,11 +1753,15 @@ async def _fetch_company(
     cleaned = (raw_query or "").strip()
     direct_ticker = _is_obvious_ticker(cleaned)
     symbol, match = await anyio.to_thread.run_sync(_resolve_symbol, raw_query)
-    data, errors = await _gather_sections(
-        symbol, sections, statement, period,
-        periods, news_items, insider_weeks, history_bars,
-        news_days, history_interval, financial_metrics or [],
-    )
+
+    async def _gather(sym: str):
+        return await _gather_sections(
+            sym, sections, statement, period,
+            periods, news_items, insider_weeks, history_bars,
+            news_days, history_interval, financial_metrics or [],
+        )
+
+    data, errors = await _gather(symbol)
     if not data and direct_ticker and match is None:
         # An all-uppercase word like "APPLE" might be a company name rather than
         # a ticker; retry with symbol search before failing.
@@ -1842,11 +1773,7 @@ async def _fetch_company(
             resolved_sym, resolved_match = symbol, None
         if resolved_sym != symbol:
             symbol, match = resolved_sym, resolved_match
-            data, errors = await _gather_sections(
-                symbol, sections, statement, period,
-                periods, news_items, insider_weeks, history_bars,
-                news_days, history_interval, financial_metrics or [],
-            )
+            data, errors = await _gather(symbol)
     if not data:
         # Every requested section failed — surface as a ToolError so the failure
         # can't be mistaken for data (see the README error convention).
@@ -2021,26 +1948,18 @@ def register(mcp: FastMCP) -> None:
         # list holding one such string (["quote,profile"]). Coerce all of them to
         # a flat list of names rather than failing on the documented format.
         if not sections:
-            requested = list(DEFAULT_SECTIONS)
+            normalized = list(DEFAULT_SECTIONS)
         else:
-            if isinstance(sections, str):
-                decoded = _decode_json_array_string(sections)
-                if decoded is not None:
-                    sections = decoded
-            if isinstance(sections, str):
-                requested = sections.split(",")
-            else:
-                if not all(isinstance(s, str) for s in sections):
-                    raise ToolError(
-                        "sections must be section name strings. Valid sections are: "
-                        + ", ".join(VALID_SECTIONS) + "."
-                    )
-                requested = [part for s in sections for part in s.split(",")]
-        normalized: list[str] = []
-        for s in requested:
-            key = (s or "").strip().lower()
-            if key and key not in normalized:
-                normalized.append(key)
+            try:
+                normalized = [
+                    s.lower()
+                    for s in _coerce_string_list(sections, strict_strings=True)
+                ]
+            except TypeError:
+                raise ToolError(
+                    "sections must be section name strings. Valid sections are: "
+                    + ", ".join(VALID_SECTIONS) + "."
+                )
 
         if not normalized:
             raise ToolError(

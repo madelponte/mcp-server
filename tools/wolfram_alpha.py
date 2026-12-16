@@ -11,7 +11,6 @@ boilerplate (the echoed query, image URLs, the verbose "Assuming …" lines).
 
 import logging
 import re
-import asyncio
 from typing import Any, Literal
 
 import httpx

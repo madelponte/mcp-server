@@ -64,6 +64,7 @@ def _extract_jsonld(soup: BeautifulSoup) -> list:
 
 _HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 _HEADING_SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+_STRIP_MEDIA_TAGS = ("script", "style", "noscript", "template", "iframe", "svg")
 _SOURCE_ANCHOR_RE = re.compile(r"^[^\s{}#]+$")
 _MAX_JSONLD_DEPTH = 64
 _MAX_JSONLD_NODES = 20000
@@ -73,6 +74,11 @@ _FALLBACK_BLOCK_TAGS = frozenset({
     "table", "tr", "ul", "ol", "dl", "figure", "details", "summary", "address",
     "hgroup", "p", "li", "pre", "blockquote", "td", "th", "dd", "dt", "figcaption",
 })
+
+
+def _content_root(soup: BeautifulSoup):
+    """Return the main content container of ``soup``."""
+    return soup.find("article") or soup.find("main") or soup.body or soup
 
 
 def _iter_jsonld_dicts(
@@ -352,6 +358,41 @@ def _page_description(
     return None
 
 
+def _build_structured_payload(
+    soup: BeautifulSoup,
+    url: str,
+    jsonld: list,
+    title: str | None,
+    outline: list[dict],
+    images: list[tuple],
+    *,
+    section: str | None = None,
+) -> dict:
+    """Assemble the common structured-mode payload for whole-page and section views."""
+    out: dict = {
+        "url": url,
+        "title": title,
+    }
+    if section is not None:
+        out["section"] = section
+    out.update(
+        {
+            "description": _page_description(soup, jsonld, title),
+            "headings": outline,
+            "jsonld": jsonld if jsonld else None,
+            "toc": (
+                [h["text"] for h in outline] or None
+                if section is not None
+                else _table_of_contents(outline, jsonld)
+            ),
+        }
+    )
+    if images:
+        out["images"] = [item[2] for item in images]
+        out["image_note"] = _IMAGE_NOTE
+    return out
+
+
 def _structured_from_html(
     html: str, url: str, max_images: int = 10, max_headings: int = 40
 ) -> dict:
@@ -360,22 +401,11 @@ def _structured_from_html(
     jsonld = _extract_jsonld(soup)
     title = _page_title(soup)
     outline = _headings_outline(soup, max_items=max_headings, base_url=url)
-    root = soup.find("article") or soup.find("main") or soup.body or soup
+    root = _content_root(soup)
     images = _prominent_image_records(
         soup, root, url, max_images=max_images, jsonld=jsonld
     )
-    out = {
-        "url": url,
-        "title": title,
-        "description": _page_description(soup, jsonld, title),
-        "headings": outline,
-        "jsonld": jsonld if jsonld else None,
-        "toc": _table_of_contents(outline, jsonld),
-    }
-    if images:
-        out["images"] = [item[2] for item in images]
-        out["image_note"] = _IMAGE_NOTE
-    return out
+    return _build_structured_payload(soup, url, jsonld, title, outline, images)
 
 
 def _structured_section_from_html(
@@ -398,33 +428,23 @@ def _structured_section_from_html(
     title = _page_title(soup)
     matched = _locate_heading(soup, section)
     if matched is None:
-        available = [
-            _heading_text(h)
-            for h in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"])
-        ]
+        available = [_heading_text(h) for h in soup.find_all(_HEADING_TAGS)]
         return None, [a for a in available if a]
     anchor_records = _heading_anchor_records(soup, url)
     outline = _section_outline(
         matched, max_items=max_headings, anchor_records=anchor_records
     )
-    root = soup.find("article") or soup.find("main") or soup.body or soup
+    root = _content_root(soup)
     candidates = _section_image_candidates(matched)
     images = _prominent_image_records(
         soup, root, url, max_images=max_images, candidates=candidates, jsonld=jsonld
     )
-    out = {
-        "url": url,
-        "title": title,
-        "section": outline[0]["text"],
-        "description": _page_description(soup, jsonld, title),
-        "headings": outline,
-        "jsonld": jsonld if jsonld else None,
-        "toc": [h["text"] for h in outline] or None,
-    }
-    if images:
-        out["images"] = [item[2] for item in images]
-        out["image_note"] = _IMAGE_NOTE
-    return out, []
+    return (
+        _build_structured_payload(
+            soup, url, jsonld, title, outline, images, section=outline[0]["text"]
+        ),
+        [],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -577,9 +597,12 @@ def _in_scope(node, scope, soup: BeautifulSoup) -> bool:
     return scope is soup or node is scope or _is_ancestor(scope, node)
 
 
-def _is_section_noise(node, matched) -> bool:
+def _is_section_noise(
+    node, matched, matched_parents: set[int] | None = None
+) -> bool:
     """True when ``node`` sits inside chrome (nav/aside/footer/...) that ``matched`` is not inside."""
-    matched_parents = {id(p) for p in matched.parents}
+    if matched_parents is None:
+        matched_parents = {id(p) for p in matched.parents}
     cur = node
     while cur is not None:
         name = getattr(cur, "name", None)
@@ -595,23 +618,41 @@ def _is_section_noise(node, matched) -> bool:
     return False
 
 
-def _section_image_candidates(matched, soup: BeautifulSoup | None = None) -> list:
+def _iter_section_elements(
+    matched,
+    scope,
+    soup: BeautifulSoup | None,
+    *,
+    skip_noise: bool = True,
+    yield_stop_heading: bool = False,
+):
+    """Yield elements in ``matched``'s section up to the next peer/higher heading."""
     matched_level = int(matched.name[1])
-    root_doc = soup or matched.find_parent("[document]")
-    scope = _section_scope_root(root_doc, matched) if root_doc is not None else None
-    images = []
-    for element in matched.find_all_next():
-        if scope is not None and not _in_scope(element, scope, root_doc):
+    matched_parents = {id(p) for p in matched.parents} if skip_noise else None
+    for el in matched.find_all_next():
+        if scope is not None and not _in_scope(el, scope, soup):
             break
-        if element.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        if skip_noise and _is_section_noise(el, matched, matched_parents):
+            continue
+        if el.name in _HEADING_TAGS:
             try:
-                if int(element.name[1]) <= matched_level:
+                if int(el.name[1]) <= matched_level:
+                    if yield_stop_heading:
+                        yield el
                     break
             except ValueError:
                 pass
-        if element.name == "img":
-            images.append(element)
-    return images
+        yield el
+
+
+def _section_image_candidates(matched, soup: BeautifulSoup | None = None) -> list:
+    root_doc = soup or matched.find_parent("[document]")
+    scope = _section_scope_root(root_doc, matched) if root_doc is not None else None
+    return [
+        el
+        for el in _iter_section_elements(matched, scope, root_doc, skip_noise=False)
+        if el.name == "img"
+    ]
 
 
 def _prominent_image_records(
@@ -761,16 +802,24 @@ def _replace_prominent_images(
 # Readable-text rendering
 # ---------------------------------------------------------------------------
 
+def _prepare_soup_content(
+    soup: BeautifulSoup, base_url: str, max_images: int
+):
+    """Find the content root, replace prominent images, annotate headings, strip scripts/media."""
+    root = _content_root(soup)
+    _replace_prominent_images(soup, root, base_url, max_images)
+    _annotate_heading_anchors(soup, root, base_url)
+    for t in soup(_STRIP_MEDIA_TAGS):
+        t.decompose()
+    return root
+
+
 def _plain_text_from_soup(
     soup: BeautifulSoup, base_url: str = "", max_images: int = 10
 ) -> str:
     """Strip scripts/styles/nav from an already-parsed soup and return readable
     text. Mutates ``soup`` (decompose), so the caller must not reuse it after."""
-    root = soup.find("article") or soup.find("main") or soup.body or soup
-    _replace_prominent_images(soup, root, base_url, max_images)
-    _annotate_heading_anchors(soup, root, base_url)
-    for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
-        t.decompose()
+    root = _prepare_soup_content(soup, base_url, max_images)
     text = root.get_text("\n", strip=True)
     # ``get_text`` separates the marker node appended to a heading; fold it back
     # onto that heading's line so plain-text and markdown modes expose the same
@@ -865,6 +914,25 @@ def _resolve_citation_href(id_map: dict, href: str, base_url: str) -> str | None
     return None
 
 
+def _resolve_link_url(
+    a,
+    soup: BeautifulSoup,
+    base_url: str,
+    id_map_ref: list[dict | None],
+) -> str | None:
+    """Resolve an ``<a href>`` target to a followable URL (external, citation, or in-page)."""
+    href = a["href"].strip()
+    if not href:
+        return None
+    if href.startswith("#"):
+        if id_map_ref[0] is None:
+            id_map_ref[0] = {t["id"]: t for t in soup.find_all(id=True)}
+        if _is_citation_marker(a):
+            return _resolve_citation_href(id_map_ref[0], href, base_url)
+        return _in_page_url(href, base_url, id_map_ref[0])
+    return _external_href(href, base_url)
+
+
 def _inline_link_urls(
     soup: BeautifulSoup, base_url: str, links: list | None = None
 ) -> None:
@@ -878,19 +946,10 @@ def _inline_link_urls(
     ``id_map`` lookups still resolve against the full ``soup`` (so footnotes at
     the bottom of the page remain reachable).
     """
-    id_map = None
+    id_map_ref: list[dict | None] = [None]
     target_links = links if links is not None else soup.find_all("a", href=True)
     for a in target_links:
-        href = a["href"].strip()
-        if href.startswith("#"):
-            if id_map is None:
-                id_map = {t["id"]: t for t in soup.find_all(id=True)}
-            if _is_citation_marker(a):
-                url = _resolve_citation_href(id_map, href, base_url)
-            else:
-                url = _in_page_url(href, base_url, id_map)
-        else:
-            url = _external_href(href, base_url)
+        url = _resolve_link_url(a, soup, base_url, id_map_ref)
         if not url:
             continue
         text = a.get_text(" ", strip=True)
@@ -906,39 +965,17 @@ def _markdown_from_soup(
     Mutates ``soup`` (decompose/unwrap), so the caller must extract anything else
     it needs (e.g. the title) before calling this and must not reuse the soup
     afterward. Split out so a caller can parse the HTML once and reuse the soup."""
-    root = soup.find("article") or soup.find("main") or soup.body or soup
-    _replace_prominent_images(soup, root, base_url, max_images)
-    _annotate_heading_anchors(soup, root, base_url)
-    for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
-        t.decompose()
+    root = _prepare_soup_content(soup, base_url, max_images)
     # Resolve links (including citations pointing to footnotes inside <aside>
     # or site <footer>) BEFORE decomposing page chrome so footnote targets and
     # their external links are still intact.
-    id_map = None
+    id_map_ref: list[dict | None] = [None]
     for a in root.find_all("a", href=True):
-        href = a["href"].strip()
-        if href.startswith("#"):
-            if id_map is None:
-                id_map = {t["id"]: t for t in soup.find_all(id=True)}
-            if _is_citation_marker(a):
-                # Citation marker → point it at the footnote's external source.
-                url = _resolve_citation_href(id_map, href, base_url)
-            else:
-                # Preserve real TOC/permalink anchors as source-page URLs;
-                # never redirect them to an unrelated link inside the section.
-                url = _in_page_url(href, base_url, id_map)
-            if url:
-                a["href"] = url
-            else:
-                a.unwrap()
-        elif not href:
-            a.unwrap()  # keep the text, drop the unfollowable link
+        url = _resolve_link_url(a, soup, base_url, id_map_ref)
+        if url:
+            a["href"] = url
         else:
-            url = _external_href(href, base_url)
-            if url:
-                a["href"] = url
-            else:
-                a.unwrap()
+            a.unwrap()
 
     for t in soup(["nav", "aside", "form", "button"]):
         t.decompose()
@@ -999,7 +1036,7 @@ def _locate_heading(soup: BeautifulSoup, section: str):
     target = _norm_heading(section)
     if not target:
         return None
-    headings = soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"])
+    headings = soup.find_all(_HEADING_TAGS)
     if not headings:
         return None
     for h in headings:
@@ -1026,47 +1063,27 @@ def _section_outline(
     outline = [first]
     root_doc = matched.find_parent("[document]")
     scope = _section_scope_root(root_doc, matched) if root_doc is not None else None
-    for el in matched.find_all_next():
-        if scope is not None and not _in_scope(el, scope, root_doc):
-            break
-        if _is_section_noise(el, matched):
+    for el in _iter_section_elements(matched, scope, root_doc):
+        if el.name not in _HEADING_TAGS:
             continue
-        if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            try:
-                lvl = int(el.name[1])
-            except ValueError:
-                continue
-            if lvl <= matched_level:
+        text = _heading_text(el)
+        if text:
+            item = {"level": int(el.name[1]), "text": text}
+            if anchor_records is not None:
+                item.update(anchor_records[id(el)])
+            outline.append(item)
+            if len(outline) >= max_items:
                 break
-            text = _heading_text(el)
-            if text:
-                item = {"level": lvl, "text": text}
-                if anchor_records is not None:
-                    item.update(anchor_records[id(el)])
-                outline.append(item)
-                if len(outline) >= max_items:
-                    break
     return outline
 
 
 def _section_links(matched, scope, soup: BeautifulSoup) -> list:
     """Return ``<a href>`` elements inside ``matched``'s section (up to the next peer/higher heading)."""
-    matched_level = int(matched.name[1])
-    links = []
-    for el in matched.find_all_next():
-        if not _in_scope(el, scope, soup):
-            break
-        if _is_section_noise(el, matched):
-            continue
-        if el.name in _HEADING_TAGS:
-            try:
-                if int(el.name[1]) <= matched_level:
-                    break
-            except ValueError:
-                pass
-        if el.name == "a" and el.has_attr("href"):
-            links.append(el)
-    return links
+    return [
+        el
+        for el in _iter_section_elements(matched, scope, soup)
+        if el.name == "a" and el.has_attr("href")
+    ]
 
 
 def _find_section(
@@ -1100,7 +1117,7 @@ def _find_section(
         max_images,
         candidates=_section_image_candidates(matched, soup),
     )
-    for t in soup(["script", "style", "noscript", "template", "iframe", "svg"]):
+    for t in soup(_STRIP_MEDIA_TAGS):
         t.decompose()
 
     # Make links inside this section followable before the text is flattened,
@@ -1109,6 +1126,7 @@ def _find_section(
 
     matched_level = int(matched.name[1])
     matched_text = matched_record["text"]
+    matched_parents = {id(p) for p in matched.parents}
 
     pieces: list[str] = []
     text_block_tags = [
@@ -1126,18 +1144,10 @@ def _find_section(
     next_heading_text: str | None = None
     next_heading_anchor: str | None = None
 
-    for el in matched.find_all_next():
-        if not _in_scope(el, scope, soup):
-            break
-        if _is_section_noise(el, matched):
-            continue
-        if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            try:
-                lvl = int(el.name[1])
-            except ValueError:
-                lvl = 99
+    for el in _iter_section_elements(matched, scope, soup, yield_stop_heading=True):
+        if el.name in _HEADING_TAGS:
             record = anchor_records.get(id(el))
-            if lvl <= matched_level:
+            if int(el.name[1]) <= matched_level:
                 next_heading_text = record["text"] if record else _heading_text(el)
                 next_heading_anchor = record["anchor"] if record else None
                 break
@@ -1184,14 +1194,10 @@ def _find_section(
             if isinstance(node, Tag):
                 if not _in_scope(node, scope, soup):
                     break
-                if _is_section_noise(node, matched):
+                if _is_section_noise(node, matched, matched_parents):
                     continue
                 if node.name in _HEADING_TAGS:
-                    try:
-                        lvl = int(node.name[1])
-                    except ValueError:
-                        lvl = 99
-                    if lvl <= matched_level:
+                    if int(node.name[1]) <= matched_level:
                         if next_heading_text is None:
                             record = anchor_records.get(id(node))
                             next_heading_text = (
@@ -1205,7 +1211,7 @@ def _find_section(
                 parent = node.parent
                 if parent is None or not _in_scope(parent, scope, soup):
                     break
-                if _is_section_noise(parent, matched):
+                if _is_section_noise(parent, matched, matched_parents):
                     continue
                 block = (
                     parent

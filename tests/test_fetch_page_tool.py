@@ -5,6 +5,7 @@ Tika extraction are monkeypatched so the routing/formatting logic is exercised
 offline. FlareSolverr and Firecrawl fallbacks are disabled unless a test needs them.
 """
 
+import asyncio
 import json
 from base64 import b64encode
 
@@ -62,7 +63,7 @@ def inline_fetch_page_thread_offloads(monkeypatch):
         return func(*args, **kwargs)
 
     monkeypatch.setattr(fp.anyio.to_thread, "run_sync", run_sync)
-    monkeypatch.setattr(fp.asyncio, "to_thread", to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
 
 
 def _fetched(text=None, *, status=200, content_type="text/html",
@@ -1820,6 +1821,58 @@ def test_reddit_archive_follows_same_host_redirect_and_blocks_cross_host(monkeyp
 
     with pytest.raises(RuntimeError, match="unexpected host"):
         run(rd._reddit_archive_get_once("/posts/search", {"ids": "evil"}))
+
+
+@pytest.mark.parametrize("base, location, allowed", [
+    ("https://user:pass@archive.example/api", "http://archive.example/v2", False),
+    ("https://user:pass@archive.example/api", "https://archive.example:8443/v2", False),
+    ("http://user:pass@archive.example:8080/api", "https://archive.example/v2", False),
+    ("https://user:pass@archive.example/api", "https://archive.example:443/v2", True),
+    ("http://user:pass@archive.example/api", "https://archive.example/v2", True),
+    # Without credentials there is nothing to leak, so same-host hops still work.
+    ("https://archive.example/api", "http://archive.example/v2", True),
+])
+def test_reddit_archive_redirect_never_leaks_credentials(
+    monkeypatch, patch_httpx, base, location, allowed
+):
+    """Basic auth must not be resent over cleartext http or to another port."""
+    monkeypatch.setattr(rd.cfg, "reddit_archive_api_url", base)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v2":
+            return httpx.Response(200, json={"data": [{"id": "abc"}]})
+        return httpx.Response(302, headers={"location": location})
+
+    patch_httpx(handler)
+    if allowed:
+        _url, data = run(rd._reddit_archive_get_once("/posts/search", {"ids": "abc"}))
+        assert data == [{"id": "abc"}]
+        assert len(seen) == 2
+        assert ("authorization" in seen[1].headers) == ("@" in base)
+    else:
+        with pytest.raises(RuntimeError, match="resend credentials"):
+            run(rd._reddit_archive_get_once("/posts/search", {"ids": "abc"}))
+        assert len(seen) == 1
+        assert "authorization" in seen[0].headers
+
+
+def test_reddit_oauth_redirect_never_resends_bearer_to_another_port(monkeypatch, patch_httpx):
+    async def fake_token():
+        return "tok-1"
+
+    monkeypatch.setattr(rd, "_reddit_token", fake_token)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(302, headers={"location": "https://oauth.reddit.com:8443/x"})
+
+    patch_httpx(handler)
+    with pytest.raises(RuntimeError, match="resend credentials"):
+        run(rd._fetch_reddit_oauth("https://www.reddit.com/comments/abc"))
+    assert len(seen) == 1
 
 
 def test_reddit_oauth_listing_is_compacted_and_cached_across_offsets(monkeypatch, tool_fns):

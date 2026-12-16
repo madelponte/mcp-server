@@ -9,7 +9,6 @@ acceptance. Returned
 dicts are raw artifacts (status / content-type / text-or-bytes / via).
 """
 
-import asyncio
 import codecs
 from http import cookiejar
 import ipaddress
@@ -23,7 +22,7 @@ import zlib
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import anyio
 import httpx
@@ -229,13 +228,7 @@ def _is_image_resource(ctype: str, url: str, body: bytes | None = None) -> bool:
     if base.startswith("image/"):
         return True
     path = (urlparse(url).path or "").lower()
-    if path.endswith(IMAGE_EXTENSIONS) and base in {
-        "",
-        "application/octet-stream",
-        "binary/octet-stream",
-        "application/download",
-        "application/x-download",
-    }:
+    if path.endswith(IMAGE_EXTENSIONS) and _generic_binary_ctype(base):
         return True
     if not body:
         return False
@@ -1136,31 +1129,28 @@ async def _direct_resource_fetch(
             f"Response from {current!r} exceeds the {max_bytes}-byte "
             "download cap (WEB_SEARCH_MAX_DOWNLOAD_BYTES)."
         )
-        async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
-            total += len(chunk)
-            chunks.append(chunk)
-            if undecided and total >= min(sniff_bytes, max_bytes or sniff_bytes):
-                sample = b"".join(chunks)
-                sniffed = _sniff_textlike_ctype(sample, ctype)
-                if sniffed == "text/html":
-                    if not read_html:
-                        return status, response_headers, b"", sniffed, True, current
-                    ctype = sniffed
-                    is_html = True
-                # JSON/XML can now continue in this same response.
-                elif sniffed:
-                    ctype = sniffed
-                undecided = False
-        body = b"".join(chunks)
-        if undecided:
-            sniffed = _sniff_textlike_ctype(body, ctype)
+        def _apply_sniff(sample: bytes) -> bool:
+            nonlocal ctype, is_html
+            sniffed = _sniff_textlike_ctype(sample, ctype)
             if sniffed == "text/html":
                 if not read_html:
-                    return status, response_headers, b"", sniffed, True, current
+                    return True
                 ctype = sniffed
                 is_html = True
             elif sniffed:
                 ctype = sniffed
+            return False
+
+        async for chunk in _iter_bounded_bytes(resp, max_bytes, error_msg):
+            total += len(chunk)
+            chunks.append(chunk)
+            if undecided and total >= min(sniff_bytes, max_bytes or sniff_bytes):
+                if _apply_sniff(b"".join(chunks)):
+                    return status, response_headers, b"", "text/html", True, current
+                undecided = False
+        body = b"".join(chunks)
+        if undecided and _apply_sniff(body):
+            return status, response_headers, b"", "text/html", True, current
         return status, response_headers, body, ctype, is_html, current
 
 
@@ -1225,7 +1215,7 @@ async def _flaresolverr_fetch(
     body = sol.get("response") or ""
     if not isinstance(body, str):
         raise RuntimeError("FlareSolverr returned a non-text response body.")
-    if max_bytes and len(body.encode("utf-8")) > max_bytes:
+    if max_bytes and _utf8_byte_size_exceeds(body, max_bytes):
         raise DownloadTooLargeError(
             f"Rendered response from {url!r} exceeds the configured "
             f"{max_bytes}-byte download cap."
@@ -1349,7 +1339,7 @@ async def _firecrawl_fetch(
     content = data.get(output_format)
     if not isinstance(content, str) or not content:
         raise RuntimeError(f"Firecrawl returned no {output_format} content.")
-    if max_bytes and len(content.encode("utf-8")) > max_bytes:
+    if max_bytes and _utf8_byte_size_exceeds(content, max_bytes):
         raise DownloadTooLargeError(
             f"Rendered response from {url!r} exceeds the configured "
             f"{max_bytes}-byte download cap."
@@ -1386,8 +1376,8 @@ async def _firecrawl_fetch(
     return status, content_type, content, title, resolved_url
 
 
-async def _render_with_firecrawl(url: str) -> dict:
-    """Fetch rendered HTML through Firecrawl for page_acquire to assess."""
+async def _render_firecrawl(url: str, *, output_format: str = "html") -> dict:
+    """Shared Firecrawl render helper for HTML pages and blocked documents."""
     api_url = cfg.firecrawl_api_url.strip()
     api_key = cfg.firecrawl_api_key.strip()
     if not api_url or not api_key:
@@ -1396,57 +1386,40 @@ async def _render_with_firecrawl(url: str) -> dict:
         )
 
     await _assert_url_allowed(url)
-    status, content_type, html, title, resolved_url = await _firecrawl_fetch(
+    status, content_type, content, title, resolved_url = await _firecrawl_fetch(
         url,
         api_url=api_url,
         api_key=api_key,
         timeout_seconds=cfg.firecrawl_timeout_seconds,
         max_bytes=cfg.max_download_bytes,
+        output_format=output_format,
     )
-    result = {
+    if output_format == "markdown" and status >= 400:
+        raise RuntimeError(f"Firecrawl received HTTP {status} for the document.")
+    result: dict[str, Any] = {
         "url": resolved_url,
         "status": status,
-        "content_type": content_type,
-        "text": html,
+        "content_type": "text/markdown" if output_format == "markdown" else content_type,
+        "text": content,
         "bytes": None,
         "via": "firecrawl",
         "title": title,
         "blocked_detected": False,
     }
+    if output_format == "markdown":
+        result["resource_kind"] = "document_text"
     # page_acquire applies the shared quality gate before caching this result.
     return result
 
 
+async def _render_with_firecrawl(url: str) -> dict:
+    """Fetch rendered HTML through Firecrawl for page_acquire to assess."""
+    return await _render_firecrawl(url, output_format="html")
+
+
 async def _render_document_with_firecrawl(url: str) -> dict:
     """Recover text for a directly blocked document through Firecrawl's parser."""
-    api_url = cfg.firecrawl_api_url.strip()
-    api_key = cfg.firecrawl_api_key.strip()
-    if not api_url or not api_key:
-        raise RuntimeError(
-            "Firecrawl is not configured (set WEB_SEARCH_FIRECRAWL_API_KEY)."
-        )
-    await _assert_url_allowed(url)
-    status, _content_type, text, title, resolved_url = await _firecrawl_fetch(
-        url,
-        api_url=api_url,
-        api_key=api_key,
-        timeout_seconds=cfg.firecrawl_timeout_seconds,
-        max_bytes=cfg.max_download_bytes,
-        output_format="markdown",
-    )
-    if status >= 400:
-        raise RuntimeError(f"Firecrawl received HTTP {status} for the document.")
-    return {
-        "url": resolved_url,
-        "status": status,
-        "content_type": "text/markdown",
-        "text": text,
-        "bytes": None,
-        "via": "firecrawl",
-        "title": title,
-        "blocked_detected": False,
-        "resource_kind": "document_text",
-    }
+    return await _render_firecrawl(url, output_format="markdown")
 
 
 # Shared by fetch_page and the Reddit helper (lives here, below both, so neither

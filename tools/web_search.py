@@ -7,13 +7,9 @@ structured data) and source metadata ready for model consumption. Use the
 companion `fetch_page` tool in structured mode for page outlines.
 """
 
-import asyncio
-from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import logging
-import re
-import time
 from typing import Annotated, Literal
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
@@ -24,10 +20,19 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from pydantic import Field
 
-from config import web_search_settings as cfg, server_settings
-from .http_pool import AsyncClientPool
+from config import (
+    BRAVE_SAFESEARCH_VALUES as _BRAVE_SAFESEARCH,
+    BRAVE_THRESHOLD_VALUES as _BRAVE_THRESHOLD_MODES,
+    parse_brave_country,
+    parse_brave_freshness,
+    parse_brave_optional_choice,
+    parse_brave_search_lang,
+    server_settings,
+    web_search_settings as cfg,
+)
+from .http_pool import AsyncClientPool, RequestQueue
 from .output_schemas import SEARCH_WEB_OUTPUT_SCHEMA
-from .serialize import log_call, redact_secrets, structured_result
+from .serialize import clamp_int, log_call, redact_secrets, structured_result
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
 
 log = logging.getLogger(__name__)
@@ -40,49 +45,11 @@ _brave_pool = AsyncClientPool("Brave Search", log=log)
 _brave_clients = _brave_pool.clients
 
 
-class _BraveRequestQueue:
-    """Serialize Brave requests and leave a quiet period after each call."""
-
-    def __init__(self) -> None:
-        self._lock = anyio.Lock()
-        self._next_request_at = 0.0
-
-    @asynccontextmanager
-    async def request_slot(self, delay_seconds: float):
-        """Yield an exclusive request slot after the configured spacing.
-
-        A zero delay disables serialization for higher-throughput Brave plans.
-        The slot covers retries as well as the initial request, preventing a
-        second concurrent tool call from creating another retrying burst.
-        """
-        if delay_seconds <= 0:
-            yield
-            return
-
-        async with self._lock:
-            wait = self._next_request_at - time.monotonic()
-            if wait > 0:
-                await anyio.sleep(wait)
-            try:
-                yield
-            finally:
-                self._next_request_at = time.monotonic() + delay_seconds
-
-
+_BraveRequestQueue = RequestQueue
 _brave_request_queue = _BraveRequestQueue()
 
-_TIME_RANGE_NO_RESTRICTION = {"", "all", "any", "none", "anytime"}
-_TIME_RANGE_TO_FRESHNESS = {
-    "day": "pd",
-    "week": "pw",
-    "month": "pm",
-    "year": "py",
-}
 _MAX_QUERY_CHARS = 600
 _MAX_QUERY_WORDS = 75
-_BRAVE_SAFESEARCH = {"off", "moderate", "strict"}
-_BRAVE_THRESHOLD_MODES = {"strict", "balanced", "lenient", "disabled"}
-_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*to\s*(\d{4}-\d{2}-\d{2})$")
 
 
 def _brave_client(verify_ssl: bool) -> httpx.AsyncClient:
@@ -145,80 +112,43 @@ def _clamp_count(
     minimum: int,
 ) -> int:
     """Resolve a model-requested count against its configured maximum."""
-    if requested is None:
-        return maximum
-    try:
-        requested = int(requested)
-    except (TypeError, ValueError):
-        return maximum
-    if requested < minimum:
-        return minimum
-    return min(requested, maximum)
+    return clamp_int(requested, maximum=maximum, minimum=minimum)
 
 
 def _resolve_time_range(value: str | None, default: str) -> tuple[str, str]:
     """Return ``(model-facing range, Brave freshness value)``."""
-    raw = default if value is None else value
-    normalized = (raw or "").strip().lower()
-    if normalized in _TIME_RANGE_NO_RESTRICTION:
-        return "all", ""
-    if normalized in _TIME_RANGE_TO_FRESHNESS:
-        return normalized, _TIME_RANGE_TO_FRESHNESS[normalized]
-    if normalized in _TIME_RANGE_TO_FRESHNESS.values():
-        friendly = next(
-            name for name, freshness in _TIME_RANGE_TO_FRESHNESS.items()
-            if freshness == normalized
-        )
-        return friendly, normalized
-
-    match = _DATE_RANGE_RE.fullmatch(normalized)
-    if match:
-        try:
-            start = date.fromisoformat(match.group(1))
-            end = date.fromisoformat(match.group(2))
-        except ValueError as exc:
-            raise ToolError(f"Invalid time_range {value!r}: invalid calendar date.") from exc
-        if start > end:
-            raise ToolError(
-                f"Invalid time_range {value!r}: start date must not follow end date."
-            )
-        # Echo the documented spaced form; Brave's freshness param is concatenated.
-        start_s, end_s = start.isoformat(), end.isoformat()
-        return f"{start_s} to {end_s}", f"{start_s}to{end_s}"
-
-    raise ToolError(
-        f"Invalid time_range {value!r}. Use day, week, month, year, all, or "
-        "YYYY-MM-DD to YYYY-MM-DD."
-    )
+    try:
+        return parse_brave_freshness(default if value is None else value)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _resolve_country(value: str | None, default: str) -> str:
-    country = (default if value is None else value).strip().upper()
-    if len(country) == 2 and country.isalpha():
-        return country
-    raise ToolError("country must be a two-letter country code such as 'US'.")
+    try:
+        return parse_brave_country(default if value is None else value)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _resolve_search_lang(value: str | None, default: str) -> str:
-    language = (default if value is None else value).strip().lower()
-    if len(language) >= 2 and all(part.isalpha() for part in language.split("-")):
-        return language
-    raise ToolError("search_lang must be a language code such as 'en' or 'zh-hans'.")
+    try:
+        return parse_brave_search_lang(default if value is None else value)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _resolve_optional_choice(
     value: str | None,
     default: str,
-    allowed: set[str],
+    allowed: set[str] | frozenset[str],
     name: str,
 ) -> str:
-    resolved = (default if value is None else value).strip().lower()
-    if not resolved or resolved in {"default", "auto", "none"}:
-        return ""
-    if resolved in allowed:
-        return resolved
-    choices = ", ".join(sorted(allowed))
-    raise ToolError(f"Invalid {name} {value!r}. Use one of: {choices}, or omit it.")
+    try:
+        return parse_brave_optional_choice(
+            default if value is None else value, allowed, name
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _brave_error_message(data: object) -> str:
@@ -549,6 +479,38 @@ async def _brave_query(
     return results
 
 
+def _brave_cfg_kwargs(**overrides) -> dict:
+    """Build ``_brave_query`` kwargs populated from ``cfg``, with optional overrides."""
+    kwargs = {
+        "api_url": cfg.brave_api_url.strip(),
+        "api_key": cfg.brave_api_key.strip(),
+        "num_results": cfg.max_num_results,
+        "country": _resolve_country(None, cfg.brave_country),
+        "search_lang": _resolve_search_lang(None, cfg.brave_search_lang),
+        "freshness": "",
+        "safesearch": _resolve_optional_choice(
+            None, cfg.brave_safesearch, _BRAVE_SAFESEARCH, "safesearch"
+        ),
+        "context_threshold_mode": _resolve_optional_choice(
+            None,
+            cfg.brave_context_threshold_mode,
+            _BRAVE_THRESHOLD_MODES,
+            "context_threshold_mode",
+        ),
+        "max_tokens": cfg.max_context_tokens,
+        "search_count": cfg.brave_search_count,
+        "max_tokens_per_url": cfg.brave_max_tokens_per_url,
+        "timeout": cfg.brave_timeout_seconds,
+        "verify_ssl": cfg.verify_ssl,
+        "user_agent": cfg.user_agent,
+        "request_delay_seconds": cfg.brave_request_delay_seconds,
+        "max_retries": cfg.brave_max_retries,
+        "retry_backoff_seconds": cfg.brave_retry_backoff_seconds,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
 def register(mcp: FastMCP) -> None:
     default_safesearch = _resolve_optional_choice(
         None, cfg.brave_safesearch, _BRAVE_SAFESEARCH, "safesearch"
@@ -681,24 +643,18 @@ def register(mcp: FastMCP) -> None:
 
         try:
             results = await _brave_query(
-                api_url=api_url,
-                api_key=api_key,
-                query=query,
-                num_results=resolved_num_results,
-                country=resolved_country,
-                search_lang=resolved_language,
-                freshness=freshness,
-                safesearch=resolved_safesearch,
-                context_threshold_mode=resolved_threshold,
-                max_tokens=resolved_max_tokens,
-                search_count=cfg.brave_search_count,
-                max_tokens_per_url=cfg.brave_max_tokens_per_url,
-                timeout=cfg.brave_timeout_seconds,
-                verify_ssl=cfg.verify_ssl,
-                user_agent=cfg.user_agent,
-                request_delay_seconds=cfg.brave_request_delay_seconds,
-                max_retries=cfg.brave_max_retries,
-                retry_backoff_seconds=cfg.brave_retry_backoff_seconds,
+                **_brave_cfg_kwargs(
+                    api_url=api_url,
+                    api_key=api_key,
+                    query=query,
+                    num_results=resolved_num_results,
+                    country=resolved_country,
+                    search_lang=resolved_language,
+                    freshness=freshness,
+                    safesearch=resolved_safesearch,
+                    context_threshold_mode=resolved_threshold,
+                    max_tokens=resolved_max_tokens,
+                )
             )
         except Exception as exc:
             detail = redact_secrets(exc, api_key)

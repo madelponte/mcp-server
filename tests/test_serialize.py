@@ -103,3 +103,17 @@ def test_url_credential_secrets_extracts_encoded_and_token_userinfo():
     assert "tok123" in url_credential_secrets("https://tok123@host.example/v1")
     assert "onlypass" in url_credential_secrets("https://:onlypass@host.example/v1")
     assert url_credential_secrets("http://[::1/") == ()
+
+
+def test_clamp_int_handles_bounds_defaults_and_booleans():
+    from tools.serialize import clamp_int
+
+    assert clamp_int(None, maximum=10) == 10
+    assert clamp_int(None, maximum=10, default=4) == 4
+    assert clamp_int(None, maximum=10, default=50) == 10
+    assert clamp_int(True, maximum=10, default=4) == 4
+    assert clamp_int(False, maximum=10, default=4) == 4
+    assert clamp_int("bad", maximum=10, default=4) == 4
+    assert clamp_int(-5, maximum=10, minimum=0) == 0
+    assert clamp_int(0, maximum=10, minimum=1) == 1
+    assert clamp_int(99, maximum=10) == 10

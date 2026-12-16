@@ -19,8 +19,8 @@ archive, RSS, Brave excerpts, oEmbed) in `tools/reddit.py`. The companion `searc
 `tools/web_search.py`.
 """
 
-import asyncio
 from bisect import bisect_right
+from dataclasses import dataclass
 import json
 import logging
 import re
@@ -39,7 +39,7 @@ from pydantic import BeforeValidator, Field
 
 from config import web_search_settings as cfg, server_settings, youtube_settings
 from .output_schemas import FETCH_PAGE_OUTPUT_SCHEMA
-from .serialize import to_json, log_call, debug_enabled, redact_secrets, structured_result
+from .serialize import clamp_int, debug_enabled, log_call, structured_result, to_json
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
 from .youtube_transcript import is_youtube_video_url, fetch_transcript
 from .reddit import (
@@ -286,12 +286,7 @@ def _resolve_query_control(
     minimum: int,
 ) -> int:
     """Resolve a model-requested query control against its safe configured cap."""
-    value = default if requested is None or isinstance(requested, bool) else requested
-    try:
-        value = int(value)
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(value, maximum))
+    return clamp_int(requested, default=default, maximum=maximum, minimum=minimum)
 
 
 def _compile_query(query: str):
@@ -805,43 +800,85 @@ def _unsupported_media_error(
 
 
 
-async def _fetch_youtube_payload(
+@dataclass(frozen=True)
+class _QueryOptions:
+    """Resolved per-call extractive query and offset-paging controls."""
+
+    query: str | None
+    offset: int
+    max_matches: int
+    context_lines: int
+    include_match_toc: bool
+
+
+def _merge_query_result(payload: dict, qres: dict) -> str:
+    """Merge query metadata into ``payload`` (joining any note) and return matched content."""
+    content = qres.pop("content")
+    extra_note = qres.pop("note", None)
+    payload.update(qres)
+    if extra_note:
+        payload["note"] = _join_note(payload.get("note"), extra_note)
+    return content
+
+
+async def _run_query(
+    text: str,
+    opts: _QueryOptions,
     url: str,
     *,
-    query: str | None,
-    offset: int,
-    max_matches: int,
-    context_lines: int,
-    include_match_toc: bool,
+    kind: str,
+    default_heading: dict | None = None,
+    heading_lookup: dict[str, dict] | None = None,
+    match_segments: list[str | None] | None = None,
 ) -> dict:
+    assert opts.query is not None
+    return await _query_payload(
+        text,
+        opts.query,
+        url,
+        kind=kind,
+        max_matches=opts.max_matches,
+        context_lines=opts.context_lines,
+        include_match_toc=opts.include_match_toc,
+        default_heading=default_heading,
+        heading_lookup=heading_lookup,
+        match_segments=match_segments,
+    )
+
+
+def _section_not_found_error(
+    section: str, fetch_url: str, available: list[str]
+) -> ToolError:
+    available_str = "; ".join(available) if available else "(none found)"
+    return ToolError(
+        f"Section '{section}' not found on {fetch_url}. "
+        f"Available headings: {available_str}. "
+        "Retry with one of those headings, or omit `section` to fetch "
+        "the whole page."
+    )
+
+
+async def _fetch_youtube_payload(url: str, opts: _QueryOptions) -> dict:
     """Build a fetch_page payload for a YouTube video transcript."""
     # Force timestamps on when filtering so each matched caption line carries
     # the [M:SS] marker the caller is usually after.
-    transcript = await fetch_transcript(url, force_timestamps=bool(query))
+    transcript = await fetch_transcript(url, force_timestamps=bool(opts.query))
     payload = {
         "url": url,
         **_provenance(url, url, 200, None, None),
         "format": "youtube_transcript",
     }
     yt_limit = _youtube_page_limit()
-    if query:
+    if opts.query:
         # Keep the metadata header (video id/language/source) for context and
         # filter only the transcript body that follows the "---" rule.
         header, sep, body = transcript.partition("\n---\n")
-        qres = await _query_payload(
-            body or transcript,
-            query,
-            url,
-            kind="transcript segment",
-            max_matches=max_matches,
-            context_lines=context_lines,
-            include_match_toc=include_match_toc,
-        )
-        filtered = f"{header}{sep}{qres.pop('content')}" if sep else qres.pop("content")
-        payload.update(qres)
-        _set_content(payload, filtered, offset=offset, hint=False, max_chars=yt_limit)
+        qres = await _run_query(body or transcript, opts, url, kind="transcript segment")
+        matched = _merge_query_result(payload, qres)
+        filtered = f"{header}{sep}{matched}" if sep else matched
+        _set_content(payload, filtered, offset=opts.offset, hint=False, max_chars=yt_limit)
     else:
-        _set_content(payload, transcript, offset=offset, hint=False, max_chars=yt_limit)
+        _set_content(payload, transcript, offset=opts.offset, hint=False, max_chars=yt_limit)
         if payload.get("truncated"):
             payload["note"] = _join_note(
                 payload.get("note"),
@@ -852,12 +889,8 @@ async def _fetch_youtube_payload(
 
 async def _fetch_reddit_payload(
     url: str,
+    opts: _QueryOptions,
     *,
-    query: str | None,
-    offset: int,
-    max_matches: int,
-    context_lines: int,
-    include_match_toc: bool,
     reddit_url: str | None = None,
 ) -> dict:
     """Acquire and format a Reddit post or listing payload.
@@ -883,33 +916,26 @@ async def _fetch_reddit_payload(
         **_provenance(url, source_url, status, ctype, fetched.get("via")),
         "format": "json",
     }
-    if query:
+    if opts.query:
         # Search a readable rendering (one heading per post/comment/item)
         # rather than the single-line JSON, so matches are extractive windows
         # that name the comment they came from.
         searchable, heading_lookup, match_segments = await anyio.to_thread.run_sync(
             reddit_query_text, compact
         )
-        qres = await _query_payload(
+        qres = await _run_query(
             searchable,
-            query,
+            opts,
             url,
             kind="Reddit titles or text",
-            max_matches=max_matches,
-            context_lines=context_lines,
-            include_match_toc=include_match_toc,
             heading_lookup=heading_lookup,
             match_segments=match_segments,
         )
         payload["format"] = "text"
-        matched = qres.pop("content")
-        query_note = qres.pop("note", None)
-        payload.update(qres)
-        if query_note:
-            payload["note"] = query_note
-        _set_content(payload, matched, hint=False, offset=offset)
+        matched = _merge_query_result(payload, qres)
+        _set_content(payload, matched, hint=False, offset=opts.offset)
     else:
-        _set_content(payload, to_json(compact), hint=False, offset=offset)
+        _set_content(payload, to_json(compact), hint=False, offset=opts.offset)
         if payload.get("truncated"):
             payload["note"] = _join_note(
                 payload.get("note"),
@@ -931,11 +957,7 @@ async def _extract_document_payload(
     status: int | None,
     ctype: str,
     via: str | None,
-    query: str | None,
-    offset: int,
-    max_matches: int,
-    context_lines: int,
-    include_match_toc: bool,
+    opts: _QueryOptions,
 ) -> dict:
     """Extract and format a document (PDF/Office/EPUB/etc.) via Tika or Firecrawl."""
     if fetched.get("resource_kind") == "document_text":
@@ -971,23 +993,15 @@ async def _extract_document_payload(
         "format": "document_text",
         "content_format": "markdown",
     }
-    if query:
-        qres = await _query_payload(
-            extracted,
-            query,
-            fetch_url,
-            kind="document content",
-            max_matches=max_matches,
-            context_lines=context_lines,
-            include_match_toc=include_match_toc,
-        )
-        doc_payload.update(qres)
-        _set_content(doc_payload, qres["content"], offset=offset, hint=False)
+    if opts.query:
+        qres = await _run_query(extracted, opts, fetch_url, kind="document content")
+        matched = _merge_query_result(doc_payload, qres)
+        _set_content(doc_payload, matched, offset=opts.offset, hint=False)
     else:
         _set_content(
             doc_payload,
             extracted,
-            offset=offset,
+            offset=opts.offset,
             suggest_query=True,
             suggest_section=False,
         )
@@ -1003,11 +1017,7 @@ async def _extract_image_payload(
     ctype: str,
     via: str | None,
     section: str | None,
-    query: str | None,
-    offset: int,
-    max_matches: int,
-    context_lines: int,
-    include_match_toc: bool,
+    opts: _QueryOptions,
 ) -> dict:
     """Format an explicit metadata placeholder for a standalone image."""
     if section:
@@ -1031,22 +1041,10 @@ async def _extract_image_payload(
             "description comes from embedded metadata, not visual analysis."
         ),
     }
-    if query:
-        qres = await _query_payload(
-            marker,
-            query,
-            fetch_url,
-            kind="image metadata",
-            max_matches=max_matches,
-            context_lines=context_lines,
-            include_match_toc=include_match_toc,
-        )
-        marker = qres.pop("content")
-        extra_note = qres.pop("note", None)
-        image_payload.update(qres)
-        if extra_note:
-            image_payload["note"] = _join_note(image_payload.get("note"), extra_note)
-    _set_content(image_payload, marker, hint=False, offset=offset)
+    if opts.query:
+        qres = await _run_query(marker, opts, fetch_url, kind="image metadata")
+        marker = _merge_query_result(image_payload, qres)
+    _set_content(image_payload, marker, hint=False, offset=opts.offset)
     return image_payload
 
 
@@ -1075,13 +1073,8 @@ async def _extract_structured_payload(
         except Exception as e:
             raise ToolError(f"Failed to parse HTML for {fetch_url}: {e}")
         if structured is None:
-            available = available[: cfg.max_enrich_headings]
-            available_str = "; ".join(available) if available else "(none found)"
-            raise ToolError(
-                f"Section '{section}' not found on {fetch_url}. "
-                f"Available headings: {available_str}. "
-                "Retry with one of those headings, or omit `section` to fetch "
-                "the whole page."
+            raise _section_not_found_error(
+                section, fetch_url, available[: cfg.max_enrich_headings]
             )
     else:
         try:
@@ -1119,11 +1112,7 @@ async def _extract_section_payload(
     via: str | None,
     section: str,
     firecrawl_title: str | None,
-    query: str | None,
-    offset: int,
-    max_matches: int,
-    context_lines: int,
-    include_match_toc: bool,
+    opts: _QueryOptions,
 ) -> dict:
     """Extract one heading's section in text mode (with optional in-section query)."""
     try:
@@ -1140,13 +1129,7 @@ async def _extract_section_payload(
             f"{fetch_url} produced no extractable text after page acquisition."
         )
     if section_data is None:
-        available_str = "; ".join(available) if available else "(none found)"
-        raise ToolError(
-            f"Section '{section}' not found on {fetch_url}. "
-            f"Available headings: {available_str}. "
-            "Retry with one of those headings, or omit `section` to fetch "
-            "the whole page."
-        )
+        raise _section_not_found_error(section, fetch_url, available)
 
     section_payload = {
         "url": fetch_url,
@@ -1162,39 +1145,33 @@ async def _extract_section_payload(
     for field in ("source_fragment", "citation_url"):
         if field in section_data:
             section_payload[field] = section_data[field]
-    if query:
+    if opts.query:
         default_heading = {
             "text": section_data["matched_heading"],
             "anchor": section_data["anchor"],
         }
         if section_data.get("citation_url"):
             default_heading["citation_url"] = section_data["citation_url"]
-        qres = await _query_payload(
+        qres = await _run_query(
             section_data["text"],
-            query,
+            opts,
             fetch_url,
             kind="content in that section",
-            max_matches=max_matches,
-            context_lines=context_lines,
-            include_match_toc=include_match_toc,
             default_heading=default_heading,
             heading_lookup=heading_lookup,
         )
-        section_payload.update(qres)
-        section_body = (
-            f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
-            f"{qres['content']}"
-        ).strip()
+        body = _merge_query_result(section_payload, qres)
     else:
-        section_body = (
-            f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
-            f"{section_data['text']}"
-        ).strip()
+        body = section_data["text"]
+    section_body = (
+        f"# {section_data['matched_heading']} {{#{section_data['anchor']}}}\n\n"
+        f"{body}"
+    ).strip()
     _set_content(
         section_payload,
         section_body,
-        offset=offset,
-        suggest_query=not query,
+        offset=opts.offset,
+        suggest_query=not opts.query,
         suggest_section=False,
     )
     return section_payload
@@ -1222,18 +1199,22 @@ async def _fetch_one(
     if not re.match(r"^https?://", url, re.I):
         raise ToolError(f"Invalid URL: {url}")
 
-    query = (query or "").strip() or None
-    resolved_max_matches = _resolve_query_control(
-        max_matches,
-        default=cfg.max_query_matches,
-        maximum=cfg.max_query_matches,
-        minimum=1,
-    )
-    resolved_context_lines = _resolve_query_control(
-        context_lines,
-        default=cfg.query_context_segments,
-        maximum=cfg.max_query_context_lines,
-        minimum=0,
+    opts = _QueryOptions(
+        query=(query or "").strip() or None,
+        offset=offset,
+        max_matches=_resolve_query_control(
+            max_matches,
+            default=cfg.max_query_matches,
+            maximum=cfg.max_query_matches,
+            minimum=1,
+        ),
+        context_lines=_resolve_query_control(
+            context_lines,
+            default=cfg.query_context_segments,
+            maximum=cfg.max_query_context_lines,
+            minimum=0,
+        ),
+        include_match_toc=include_match_toc,
     )
 
     mode = (mode or "text").lower().strip()
@@ -1245,14 +1226,7 @@ async def _fetch_one(
     # directly (via the YouTube helper) instead of fetching the watch page,
     # so the model needs only this one tool for both web pages and videos.
     if is_youtube_video_url(url):
-        return await _fetch_youtube_payload(
-            url,
-            query=query,
-            offset=offset,
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
-        )
+        return await _fetch_youtube_payload(url, opts)
 
     section = (section or "").strip() or None
 
@@ -1265,25 +1239,10 @@ async def _fetch_one(
                 f"Unsupported Reddit shortlink {url}: expected "
                 "https://redd.it/<post id>. Pass the full reddit.com post URL instead."
             )
-        return await _fetch_reddit_payload(
-            url,
-            query=query,
-            offset=offset,
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
-            reddit_url=expanded,
-        )
+        return await _fetch_reddit_payload(url, opts, reddit_url=expanded)
 
     if is_reddit_url(url):
-        return await _fetch_reddit_payload(
-            url,
-            query=query,
-            offset=offset,
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
-        )
+        return await _fetch_reddit_payload(url, opts)
 
     fetch_url = url
     try:
@@ -1336,17 +1295,7 @@ async def _fetch_one(
         or _sniff_document_bytes(fetched.get("bytes"))
     ):
         return await _extract_document_payload(
-            url,
-            fetch_url,
-            fetched,
-            status=status,
-            ctype=ctype,
-            via=via,
-            query=query,
-            offset=offset,
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
+            url, fetch_url, fetched, status=status, ctype=ctype, via=via, opts=opts
         )
 
     # Standalone images return an explicit metadata placeholder rather than
@@ -1363,11 +1312,7 @@ async def _fetch_one(
             ctype=ctype,
             via=via,
             section=section,
-            query=query,
-            offset=offset,
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
+            opts=opts,
         )
 
     if fetched.get("bytes") is not None and fetched.get("text") is None:
@@ -1388,13 +1333,13 @@ async def _fetch_one(
             }
             # query=/section= can't narrow JSON, so flag truncation without
             # the retry hint that points at them — but offset= still pages it.
-            _set_content(json_payload, to_json(compact), hint=False, offset=offset)
+            _set_content(json_payload, to_json(compact), hint=False, offset=opts.offset)
             return json_payload
         except Exception:
             pass
 
     # HTML / text: each branch parses the HTML exactly once.
-    if mode == "structured" and not query:
+    if mode == "structured" and not opts.query:
         return await _extract_structured_payload(
             url,
             fetch_url,
@@ -1416,11 +1361,7 @@ async def _fetch_one(
             via=via,
             section=section,
             firecrawl_title=firecrawl_title,
-            query=query,
-            offset=offset,
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
+            opts=opts,
         )
 
     try:
@@ -1449,32 +1390,28 @@ async def _fetch_one(
         "title": soup_title,
     }
 
-    if query:
-        qres = await _query_payload(
+    if opts.query:
+        qres = await _run_query(
             plain,
-            query,
+            opts,
             fetch_url,
             kind="content",
-            max_matches=resolved_max_matches,
-            context_lines=resolved_context_lines,
-            include_match_toc=include_match_toc,
             heading_lookup=heading_lookup,
         )
-        content = qres.pop("content")
+        content = _merge_query_result(text_payload, qres)
         if soup_title:
             content = f"{soup_title}\n\n{content}"
-        text_payload.update(qres)
         _set_content(
             text_payload,
             content,
-            offset=offset,
+            offset=opts.offset,
             suggest_query=False,
             suggest_section=True,
         )
     else:
         if soup_title:
             plain = f"{soup_title}\n\n{plain}"
-        _set_content(text_payload, plain, offset=offset)
+        _set_content(text_payload, plain, offset=opts.offset)
 
     return text_payload
 

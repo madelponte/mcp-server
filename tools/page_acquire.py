@@ -100,14 +100,11 @@ def _bound_host_tables(now: float) -> None:
         if expiry <= now:
             _open_circuits.pop(host, None)
     # Dicts preserve insertion order, so the front holds the oldest hosts.
-    while len(_host_failures) > _MAX_TRACKED_HOSTS:
-        oldest = next(iter(_host_failures))
-        _host_failures.pop(oldest, None)
-        _open_circuits.pop(oldest, None)
-    while len(_open_circuits) > _MAX_TRACKED_HOSTS:
-        oldest = next(iter(_open_circuits))
-        _open_circuits.pop(oldest, None)
-        _host_failures.pop(oldest, None)
+    for table, other in ((_host_failures, _open_circuits), (_open_circuits, _host_failures)):
+        while len(table) > _MAX_TRACKED_HOSTS:
+            oldest = next(iter(table))
+            table.pop(oldest, None)
+            other.pop(oldest, None)
 
 
 def _circuit_open(url: str) -> bool:
@@ -207,15 +204,6 @@ def _unpack_direct_probe(result: tuple, default_url: str) -> tuple[int, dict, by
     return status, headers, body, ctype, is_html, default_url
 
 
-def _unpack_httpx_fetch(result: tuple, default_url: str) -> tuple[int, dict, bytes, str, str]:
-    """Accept 5-tuple (with final URL) or 4-tuple (legacy stubs)."""
-    if len(result) == 5:
-        status, headers, body, ctype, final_url = result
-        return status, headers, body, ctype, final_url or default_url
-    status, headers, body, ctype = result
-    return status, headers, body, ctype, default_url
-
-
 async def _assess(
     fetched: dict,
     url: str,
@@ -297,17 +285,8 @@ async def _firecrawl_document(
         fetched = await _render_document_with_firecrawl(url)
     except (SSRFError, DownloadTooLargeError):
         raise
-    except RuntimeError as exc:
-        # Distinguish Firecrawl API errors from HTTP errors
-        exc_str = str(exc)
-        if "Firecrawl returned HTTP" in exc_str:
-            return None, f"Firecrawl document recovery failed: HTTP error ({exc_str})"
-        elif "Firecrawl is not configured" in exc_str or "Firecrawl returned" in exc_str:
-            return None, f"Firecrawl document recovery failed: API error ({exc_str})"
-        else:
-            return None, f"Firecrawl document recovery failed: {exc_str}"
     except Exception as exc:
-        return None, f"Firecrawl document recovery failed: {type(exc).__name__} ({_error_detail(exc)})"
+        return None, _error_detail(exc)
     assessment = await _assess(
         fetched, fetched.get("url") or url, probe_status=probe_status
     )
@@ -484,6 +463,21 @@ def _direct_result(url: str, status: int, body: bytes, ctype: str) -> dict:
     }
 
 
+async def _recover_document_html(
+    probe_url: str, cache_url: str, probe_status: int | None
+) -> dict:
+    """Recover text for a document URL that served an HTML denial/challenge."""
+    recovered, document_error = await _firecrawl_document(
+        probe_url, cache_url=cache_url, probe_status=probe_status
+    )
+    if recovered is not None:
+        return recovered
+    raise PageAcquisitionError(
+        "Document URL returned HTML instead of a document; "
+        f"Firecrawl document recovery failed: {document_error}"
+    )
+
+
 async def _acquire_page(url: str) -> dict:
     """Return one accepted raw fetch, preferring browser rendering for HTML."""
     cached = _page_cache.get(url)
@@ -555,15 +549,7 @@ async def _acquire_page(url: str) -> dict:
 
     if is_html and direct_only:
         if _is_tika_document("", probe_url):
-            recovered, document_error = await _firecrawl_document(
-                probe_url, cache_url=url, probe_status=renderer_probe_status
-            )
-            if recovered is not None:
-                return recovered
-            raise PageAcquisitionError(
-                "Document URL returned HTML instead of a document; "
-                f"Firecrawl document recovery failed: {document_error}"
-            )
+            return await _recover_document_html(probe_url, url, renderer_probe_status)
         raise UnexpectedResourceHTMLError(status)
 
     if not is_html:
@@ -573,15 +559,7 @@ async def _acquire_page(url: str) -> dict:
         if fetched["resource_kind"] == "html_at_document_url":
             if status in _AUTHORITATIVE_HTML_ERROR_STATUSES:
                 return fetched
-            recovered, document_error = await _firecrawl_document(
-                probe_url, cache_url=url, probe_status=renderer_probe_status
-            )
-            if recovered is not None:
-                return recovered
-            raise PageAcquisitionError(
-                "Document URL returned HTML instead of a document; "
-                f"Firecrawl document recovery failed: {document_error}"
-            )
+            return await _recover_document_html(probe_url, url, renderer_probe_status)
         if status < 400:
             _cache_page(url, fetched)
         return fetched

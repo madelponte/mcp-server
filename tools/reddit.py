@@ -17,7 +17,6 @@ the payload's URL and model-facing caveats. `RedditPostDeletedError` means the
 post is gone and no copy survives.
 """
 
-import asyncio
 from http import cookiejar
 import json
 import logging
@@ -34,12 +33,11 @@ from bs4 import BeautifulSoup
 
 from config import web_search_settings as cfg
 from .cache import TTLCache
-from .http_pool import AsyncClientPool
+from .http_pool import AsyncClientPool, RequestQueue
 from .serialize import to_json
 from .page_acquire import UnexpectedResourceHTMLError, acquire_page as _acquire_page
 from .web_extract import _markdown_from_soup, _plain_text_from_soup
 from .web_fetch import (
-    DownloadTooLargeError,
     _NullCookiePolicy,
     _decode_body,
     _iter_bounded_bytes,
@@ -47,11 +45,8 @@ from .web_fetch import (
     _utf8_byte_size_exceeds,
 )
 from .web_search import (
-    _BRAVE_SAFESEARCH,
+    _brave_cfg_kwargs,
     _brave_query,
-    _resolve_country,
-    _resolve_optional_choice,
-    _resolve_search_lang,
 )
 
 
@@ -77,12 +72,17 @@ async def close_clients() -> None:
     await _client_pool.aclose()
 
 
+def _cache_if_fits(cache: TTLCache, key: str, value: Any, size_text: str) -> None:
+    """Store ``value`` in ``cache`` only when ``size_text`` fits within cache_max_item_bytes."""
+    limit = cfg.cache_max_item_bytes
+    if limit > 0 and _utf8_byte_size_exceeds(size_text, limit):
+        return
+    cache.set(key, value)
+
+
 def _cache_reddit_archive(cache_key: str, result: tuple[dict, Any]) -> None:
     """Cache an archive result only when it fits within cache_max_item_bytes."""
-    limit = cfg.cache_max_item_bytes
-    if limit > 0 and _utf8_byte_size_exceeds(to_json(result[1]), limit):
-        return
-    _reddit_archive_cache.set(cache_key, result)
+    _cache_if_fits(_reddit_archive_cache, cache_key, result, to_json(result[1]))
 
 
 # ---------------------------------------------------------------------------
@@ -185,17 +185,13 @@ def _invalidate_reddit_token() -> None:
     _reddit_access_token_credentials = None
 
 
-class _RedditRequestQueue:
+class _RedditRequestQueue(RequestQueue):
     """Serialize Reddit acquisitions and leave a quiet period between them.
 
     Reddit's anonymous RSS/HTML endpoints throttle bursts aggressively on hosted
     IPs. One slot covers the complete fallback chain so concurrent tool calls do
     not each fan out into RSS, oEmbed, and Brave requests at the same time.
     """
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._next_request_at = 0.0
 
     async def acquire(self, url: str) -> tuple[dict, Any, str, list[str]]:
         # A cached OAuth or archive result makes no upstream request, so it
@@ -213,13 +209,11 @@ class _RedditRequestQueue:
             cached = _reddit_cached_result(url)
             if cached is not None:
                 return cached
-            wait = self._next_request_at - time.monotonic()
-            if wait > 0:
-                await anyio.sleep(wait)
+            await self._wait(delay)
             try:
                 return await _acquire_reddit_unqueued(url)
             finally:
-                self._next_request_at = time.monotonic() + delay
+                self._last_at = time.monotonic()
 
 
 _reddit_request_queue = _RedditRequestQueue()
@@ -652,55 +646,111 @@ async def _reddit_token() -> str:
         return token
 
 
-async def _fetch_reddit_oauth(url: str) -> dict:
-    """Fetch one Reddit JSON representation using application-only OAuth."""
-    token = await _reddit_token()
-    current = _reddit_oauth_url(url)
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "User-Agent": cfg.reddit_user_agent.strip(),
-        "Accept": "application/json",
-    }
-    status = 0
-    ctype = "application/json"
-    chunks: list[bytes] = []
+def _redirect_keeps_credentials_safe(current: httpx.URL, target: httpx.URL) -> bool:
+    """Whether credentials sent to ``current`` may be resent to same-host ``target``.
+
+    Only the same scheme and port qualify, plus the standard http→https upgrade
+    on default ports (which ``httpx.URL.port`` reports as None).
+    """
+    if (current.scheme, current.port) == (target.scheme, target.port):
+        return True
+    return (
+        current.scheme == "http"
+        and target.scheme == "https"
+        and current.port is None
+        and target.port is None
+    )
+
+
+async def _stream_reddit_host(
+    url: str,
+    *,
+    allowed_host: str,
+    allowed_schemes: tuple[str, ...],
+    headers: dict[str, str],
+    label: str,
+    auth: tuple[str, str] | None = None,
+    cap_error_body: int = 0,
+) -> tuple[int, dict[str, str], bytes, str]:
+    """Stream GET ``url`` following same-host redirects under the download byte cap.
+
+    A request carrying credentials also refuses a redirect that would resend them
+    over cleartext http or to another port.
+    """
+    current = url
     client = _http_client()
+    stream_kwargs: dict[str, Any] = {
+        "headers": headers,
+        "timeout": cfg.http_timeout_seconds,
+    }
+    if auth is not None:
+        stream_kwargs["auth"] = auth
+    has_credentials = auth is not None or "Authorization" in headers
+
     for _ in range(_MAX_REDDIT_REDIRECTS + 1):
-        async with client.stream(
-            "GET", current, headers=headers, timeout=cfg.http_timeout_seconds
-        ) as response:
+        async with client.stream("GET", current, **stream_kwargs) as response:
             location = response.headers.get("location")
             if response.is_redirect and location:
                 next_url = str(response.url.join(location))
                 parsed_next = urlparse(next_url)
                 if (
-                    parsed_next.scheme != "https"
-                    or (parsed_next.hostname or "").lower() != "oauth.reddit.com"
+                    parsed_next.scheme not in allowed_schemes
+                    or (parsed_next.hostname or "").lower() != allowed_host
                 ):
                     raise RuntimeError(
-                        f"Reddit OAuth redirected to unexpected host: {next_url}"
+                        f"{label} redirected to unexpected host: {next_url}"
+                    )
+                if has_credentials and not _redirect_keeps_credentials_safe(
+                    response.url, httpx.URL(next_url)
+                ):
+                    raise RuntimeError(
+                        f"{label} redirect refused: it would resend credentials "
+                        "over http or to another port"
                     )
                 current = next_url
                 continue
-            chunks = []
+            status = response.status_code
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            if status >= 400 and cap_error_body > 0:
+                body = b""
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    if len(body) > cap_error_body:
+                        break
+                return status, resp_headers, body, current
+            chunks: list[bytes] = []
             error_msg = (
-                f"Reddit OAuth response exceeds the {cfg.max_download_bytes}-byte "
+                f"{label} response exceeds the {cfg.max_download_bytes}-byte "
                 "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
             )
             async for chunk in _iter_bounded_bytes(
                 response, cfg.max_download_bytes, error_msg
             ):
                 chunks.append(chunk)
-            status = response.status_code
-            ctype = response.headers.get("content-type", "application/json")
-            break
-    else:
-        raise RuntimeError(f"Reddit OAuth exceeded {_MAX_REDDIT_REDIRECTS} redirects")
+            return status, resp_headers, b"".join(chunks), current
+    raise RuntimeError(f"{label} exceeded {_MAX_REDDIT_REDIRECTS} redirects")
+
+
+async def _fetch_reddit_oauth(url: str) -> dict:
+    """Fetch one Reddit JSON representation using application-only OAuth."""
+    token = await _reddit_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": cfg.reddit_user_agent.strip(),
+        "Accept": "application/json",
+    }
+    status, resp_headers, body, current = await _stream_reddit_host(
+        _reddit_oauth_url(url),
+        allowed_host="oauth.reddit.com",
+        allowed_schemes=("https",),
+        headers=headers,
+        label="Reddit OAuth",
+    )
     if status == 401:
         _invalidate_reddit_token()
     if status >= 400:
         raise RuntimeError(f"Reddit OAuth JSON returned HTTP {status}")
-    body = b"".join(chunks)
+    ctype = resp_headers.get("content-type", "application/json")
     return {
         "url": current,
         "status": status,
@@ -735,22 +785,22 @@ def _brave_configured() -> bool:
     return bool(cfg.brave_api_key.strip() and cfg.brave_api_url.strip())
 
 
+_REDDIT_NOT_FOUND_MESSAGE = (
+    "Reddit reports that this post does not exist: it was deleted, or the "
+    "URL is wrong. No archived copy is available."
+)
+
+
 async def _fetch_reddit_oembed(url: str) -> tuple[dict, dict]:
     """Fetch Reddit's official oEmbed record (title/author, no body) for a post."""
     try:
         fetched = await _acquire_page(_reddit_oembed_url(url))
     except UnexpectedResourceHTMLError as exc:
         if exc.status == 404:
-            raise RedditPostDeletedError(
-                "Reddit reports that this post does not exist: it was deleted, or the "
-                "URL is wrong. No archived copy is available."
-            ) from exc
+            raise RedditPostDeletedError(_REDDIT_NOT_FOUND_MESSAGE) from exc
         raise RuntimeError(f"HTTP {exc.status}") from exc
     if fetched.get("status") == 404:
-        raise RedditPostDeletedError(
-            "Reddit reports that this post does not exist: it was deleted, or the "
-            "URL is wrong. No archived copy is available."
-        )
+        raise RedditPostDeletedError(_REDDIT_NOT_FOUND_MESSAGE)
     if fetched.get("status", 0) >= 400:
         raise RuntimeError(f"HTTP {fetched['status']}")
     data = json.loads(fetched.get("text") or "")
@@ -844,67 +894,31 @@ async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
     public_base = base._replace(netloc=base.netloc.rsplit("@", 1)[-1]).geturl()
     request_url = f"{public_base}{path}?{urlencode(params)}"
     headers = {"User-Agent": _ARCHIVE_USER_AGENT, "Accept": "application/json"}
-    current = request_url
-    base_host = (base.hostname or "").lower()
-    chunks: list[bytes] = []
     try:
-        client = _http_client()
-        for _ in range(_MAX_REDDIT_REDIRECTS + 1):
-            stream_kwargs: dict[str, Any] = {
-                "headers": headers,
-                "timeout": cfg.http_timeout_seconds,
-            }
-            if auth is not None:
-                stream_kwargs["auth"] = auth
-            async with client.stream("GET", current, **stream_kwargs) as response:
-                location = response.headers.get("location")
-                if response.is_redirect and location:
-                    next_url = str(response.url.join(location))
-                    parsed_next = urlparse(next_url)
-                    if (
-                        parsed_next.scheme not in ("http", "https")
-                        or (parsed_next.hostname or "").lower() != base_host
-                    ):
-                        raise RuntimeError(
-                            f"Archive redirected to unexpected host: {next_url}"
-                        )
-                    current = next_url
-                    continue
-                status = response.status_code
-                if status >= 400:
-                    detail = f"HTTP {status}"
-                    reset = response.headers.get("x-ratelimit-reset")
-                    if status == 429 and reset:
-                        detail += f", rate limit resets in {reset}s"
-                    body = b""
-                    async for chunk in response.aiter_bytes():
-                        body += chunk
-                        if len(body) > 4096:
-                            break
-                    error = _archive_error_text(body)
-                    if error:
-                        _raise_archive_error(error, f"{detail}, ")
-                    raise RuntimeError(detail)
-                chunks = []
-                error_msg = (
-                    f"Archive response exceeds the {cfg.max_download_bytes}-byte "
-                    "WEB_SEARCH_MAX_DOWNLOAD_BYTES cap."
-                )
-                async for chunk in _iter_bounded_bytes(
-                    response, cfg.max_download_bytes, error_msg
-                ):
-                    chunks.append(chunk)
-                break
-        else:
-            raise RuntimeError(
-                f"Archive exceeded {_MAX_REDDIT_REDIRECTS} redirects"
-            )
+        status, resp_headers, raw_body, _current = await _stream_reddit_host(
+            request_url,
+            allowed_host=(base.hostname or "").lower(),
+            allowed_schemes=("http", "https"),
+            headers=headers,
+            label="Archive",
+            auth=auth,
+            cap_error_body=4096,
+        )
     except httpx.RequestError as exc:
         raise RuntimeError(
             f"network error: {exc.__class__.__name__} - {str(exc)[:200]}"
         ) from exc
+    if status >= 400:
+        detail = f"HTTP {status}"
+        reset = resp_headers.get("x-ratelimit-reset")
+        if status == 429 and reset:
+            detail += f", rate limit resets in {reset}s"
+        error = _archive_error_text(raw_body)
+        if error:
+            _raise_archive_error(error, f"{detail}, ")
+        raise RuntimeError(detail)
     try:
-        body = json.loads(b"".join(chunks))
+        body = json.loads(raw_body)
     except ValueError as exc:
         raise RuntimeError("response was not valid JSON") from exc
     if not isinstance(body, dict):
@@ -1116,10 +1130,9 @@ def _reddit_cached_result(url: str) -> tuple[dict, Any, str, list[str]] | None:
 
 def _cache_reddit_oauth(url: str, fetched: dict, compact: Any) -> None:
     """Cache a compacted OAuth result when it fits within cache_max_item_bytes."""
-    limit = cfg.cache_max_item_bytes
-    if limit > 0 and _utf8_byte_size_exceeds(fetched.get("text") or "", limit):
-        return
-    _reddit_oauth_cache.set(_reddit_oauth_url(url), (fetched, compact))
+    _cache_if_fits(
+        _reddit_oauth_cache, _reddit_oauth_url(url), (fetched, compact), fetched.get("text") or ""
+    )
 
 
 def _reddit_archive_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
@@ -1459,30 +1472,15 @@ async def _fetch_reddit_brave(url: str, oembed: dict | None) -> tuple[dict, dict
         raise RuntimeError("no post title or URL slug to search for")
 
     results = await _brave_query(
-        api_url=cfg.brave_api_url.strip(),
-        api_key=cfg.brave_api_key.strip(),
-        query=query,
-        num_results=cfg.max_num_results,
-        country=_resolve_country(None, cfg.brave_country),
-        search_lang=_resolve_search_lang(None, cfg.brave_search_lang),
-        # Any age: a configured search_web freshness default must not hide the
-        # older thread the model explicitly asked for.
-        freshness="",
-        safesearch=_resolve_optional_choice(
-            None, cfg.brave_safesearch, _BRAVE_SAFESEARCH, "safesearch"
-        ),
-        # Results are filtered to the exact submission id below, so favor
-        # coverage over Brave's relevance threshold.
-        context_threshold_mode="lenient",
-        max_tokens=cfg.max_context_tokens,
-        search_count=cfg.brave_search_count,
-        max_tokens_per_url=cfg.brave_max_tokens_per_url,
-        timeout=cfg.brave_timeout_seconds,
-        verify_ssl=cfg.verify_ssl,
-        user_agent=cfg.user_agent,
-        request_delay_seconds=cfg.brave_request_delay_seconds,
-        max_retries=cfg.brave_max_retries,
-        retry_backoff_seconds=cfg.brave_retry_backoff_seconds,
+        **_brave_cfg_kwargs(
+            query=query,
+            # Any age: a configured search_web freshness default must not hide
+            # the older thread the model explicitly asked for.
+            freshness="",
+            # Results are filtered to the exact submission id below, so favor
+            # coverage over Brave's relevance threshold.
+            context_threshold_mode="lenient",
+        )
     )
     matches = [r for r in results if _reddit_post_id(r.get("url") or "") == post_id]
     excerpts = list(dict.fromkeys(

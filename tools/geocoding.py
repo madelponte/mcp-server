@@ -22,13 +22,9 @@ User-Agent and a 1 req/sec cap on the public API) is honored — see config.py.
 import logging
 import math
 import re
-import time
-import asyncio
-from contextlib import asynccontextmanager
 from typing import Annotated
 from urllib.parse import parse_qs, unquote, urlparse
 
-import anyio
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -37,9 +33,15 @@ from pydantic import Field
 
 from config import geocoding_settings as cfg
 from .cache import TTLCache
-from .http_pool import AsyncClientPool
+from .http_pool import AsyncClientPool, RequestQueue
 from .output_schemas import PLACES_OUTPUT_SCHEMA
-from .serialize import log_call, redact_secrets, structured_result
+from .serialize import (
+    clamp_int,
+    log_call,
+    redact_secrets,
+    structured_result,
+    url_credential_secrets,
+)
 from .tool_annotations import READ_ONLY_EXTERNAL_TOOL
 
 log = logging.getLogger(__name__)
@@ -53,11 +55,7 @@ _http_clients = _client_pool.clients
 
 def _backend_error(exc: Exception, endpoint: str) -> str:
     """Format an HTTP error without exposing basic-auth URL credentials."""
-    try:
-        password = urlparse(endpoint).password or ""
-    except ValueError:
-        password = ""
-    return redact_secrets(exc, password)
+    return redact_secrets(exc, *url_credential_secrets(endpoint))
 
 
 def _http_client() -> httpx.AsyncClient:
@@ -90,32 +88,11 @@ _cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 # request starts still lets slow Overpass queries overlap and exhaust its slots.
 # anyio.Lock is FIFO-fair, so a burst waits its turn without blocking the event
 # loop. The limiter is module-global so this holds across every tool invocation.
-class _RateLimiter:
-    """Serializes full requests and spaces consecutive starts by `interval`."""
+class _RateLimiter(RequestQueue):
+    """Serializes full requests and spaces consecutive starts by ``interval``."""
 
     def __init__(self) -> None:
-        self._lock = anyio.Lock()
-        self._last_call = 0.0
-
-    async def _wait(self, interval: float) -> None:
-        wait = self._last_call + interval - time.monotonic()
-        if wait > 0:
-            await anyio.sleep(wait)
-        self._last_call = time.monotonic()
-
-    @asynccontextmanager
-    async def request_slot(self, interval: float):
-        """Queue a full HTTP request, preventing concurrent backend calls.
-
-        Queueing is disabled with the throttle when ``interval <= 0`` so a
-        self-hosted deployment can retain full concurrency.
-        """
-        if interval <= 0:
-            yield
-            return
-        async with self._lock:
-            await self._wait(interval)
-            yield
+        super().__init__(space_from="start")
 
 
 _osm_limiter = _RateLimiter()
@@ -318,13 +295,7 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def _clamp(value, default: int, maximum: int) -> int:
     """Clamp a model-supplied count into [1, maximum]; None uses the default."""
-    if value is None:
-        return min(default, maximum)
-    try:
-        v = int(value)
-    except (TypeError, ValueError):
-        return min(default, maximum)
-    return max(1, min(v, maximum))
+    return clamp_int(value, default=default, maximum=maximum, minimum=1)
 
 
 def _compose_address(tags: dict) -> str | None:
@@ -447,23 +418,21 @@ def _parse_coordinates(text: str | None) -> tuple[float, float] | None:
                     return coords
 
         fragment = unquote(parsed.fragment or "")
-        match = re.search(
-            r"(?:^|/)map=\d+(?:\.\d+)?/([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)",
-            fragment,
-        )
-        if match:
-            lat, lon = float(match.group(1)), float(match.group(2))
-            if _valid_lat_lon(lat, lon):
-                return lat, lon
-
-        path_match = re.search(
-            r"/@([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)(?:[,/]|$)",
-            parsed.path or "",
-        )
-        if path_match:
-            lat, lon = float(path_match.group(1)), float(path_match.group(2))
-            if _valid_lat_lon(lat, lon):
-                return lat, lon
+        for pattern, target in (
+            (
+                r"(?:^|/)map=\d+(?:\.\d+)?/([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)",
+                fragment,
+            ),
+            (
+                r"/@([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)(?:[,/]|$)",
+                parsed.path or "",
+            ),
+        ):
+            match = re.search(pattern, target)
+            if match:
+                lat, lon = float(match.group(1)), float(match.group(2))
+                if _valid_lat_lon(lat, lon):
+                    return lat, lon
         return None
 
     return _parse_plain_coordinates(raw)
@@ -878,6 +847,46 @@ def _overpass_elements(resp: httpx.Response) -> list:
     return elements
 
 
+def _element_coords(el: dict) -> tuple[float | None, float | None]:
+    """Extract ``(lat, lon)`` from an Overpass node or way/relation center."""
+    if el.get("type") == "node":
+        return el.get("lat"), el.get("lon")
+    center = el.get("center") or {}
+    return center.get("lat"), center.get("lon")
+
+
+def _parse_location_input(
+    near: str | None,
+    latitude: float | None,
+    longitude: float | None,
+    *,
+    missing_error: str,
+    relative_guidance: str,
+) -> tuple[str, tuple[float, float] | tuple[str, str] | str]:
+    """Resolve location parameters to ``('coords', (lat, lon))``, ``('osm', (t, id))``, or ``('query', text)``."""
+    if latitude is not None and longitude is not None:
+        lat, lon = float(latitude), float(longitude)
+        if not _valid_lat_lon(lat, lon):
+            raise ToolError(
+                f"Invalid coordinates: latitude {lat!r}, longitude {lon!r}. "
+                "Latitude must be -90..90 and longitude -180..180."
+            )
+        return "coords", (lat, lon)
+    text = (near or "").strip()
+    if not text:
+        raise ToolError(missing_error)
+    if osm_object := _parse_osm_object_url(text):
+        return "osm", osm_object
+    if coords := _parse_coordinates(text):
+        return "coords", coords
+    if _is_relative_location(text):
+        raise ToolError(
+            f"'{text}' is a relative location, and this server has no access "
+            f"to the user's location. {relative_guidance}"
+        )
+    return "query", text
+
+
 async def _nearby_towns(
     lat: float, lon: float, n: int, exclude: str | None
 ) -> list[dict]:
@@ -905,11 +914,7 @@ async def _nearby_towns(
     }
     towns = []
     for el in elements:
-        if el.get("type") == "node":
-            e_lat, e_lon = el.get("lat"), el.get("lon")
-        else:
-            center = el.get("center") or {}
-            e_lat, e_lon = center.get("lat"), center.get("lon")
+        e_lat, e_lon = _element_coords(el)
         if e_lat is None or e_lon is None:
             continue
 
@@ -1036,79 +1041,58 @@ def register(mcp: FastMCP) -> None:
         # around it. Accepts a name/address or coordinates, including coordinates
         # embedded in common map URLs returned by map search engines.
         if place_details:
-            coords = None
-            osm_object = None
-            if latitude is not None and longitude is not None:
-                coords = (float(latitude), float(longitude))
-            elif near and near.strip():
-                osm_object = _parse_osm_object_url(near)
-                coords = _parse_coordinates(near) if not osm_object else None
-
-            if osm_object:
-                payload = await _place_lookup_osm_object(*osm_object)
-                return structured_result(log, "find_nearby_places", payload)
-            if coords:
-                payload = await _place_lookup_coords(*coords)
-                return structured_result(log, "find_nearby_places", payload)
-
-            if not (near and near.strip()):
-                raise ToolError(
+            kind, target = _parse_location_input(
+                near,
+                latitude,
+                longitude,
+                missing_error=(
                     "place_details lookup needs a place name/address in `near`, "
                     "a coordinate string like '45.515,-122.679', or "
                     "`latitude` and `longitude`."
-                )
-            if _is_relative_location(near):
-                raise ToolError(
-                    f"'{near.strip()}' is a relative location, and this server has "
-                    "no access to the user's location. Pass an actual place name "
-                    "or address as `near`."
-                )
-            payload = await _place_lookup(near.strip())
+                ),
+                relative_guidance="Pass an actual place name or address as `near`.",
+            )
+            if kind == "osm":
+                payload = await _place_lookup_osm_object(*target)  # type: ignore[misc]
+            elif kind == "coords":
+                payload = await _place_lookup_coords(*target)  # type: ignore[misc]
+            else:
+                payload = await _place_lookup(target)  # type: ignore[arg-type]
             return structured_result(log, "find_nearby_places", payload)
 
         if not (category or "").strip():
             raise ToolError("Empty category. Say what to look for, e.g. 'pharmacy'.")
 
         # Resolve the search center.
-        center_name = None
-        if latitude is not None and longitude is not None:
-            lat, lon = float(latitude), float(longitude)
-            if not _valid_lat_lon(lat, lon):
-                raise ToolError(
-                    f"Invalid coordinates: latitude {lat!r}, longitude {lon!r}. "
-                    "Latitude must be -90..90 and longitude -180..180."
-                )
-        elif near and near.strip():
-            osm_object = _parse_osm_object_url(near)
-            if osm_object:
-                match = await _lookup_osm_object(*osm_object)
-                lat = match["latitude"]
-                lon = match["longitude"]
-                center_name = match["name"]
-            elif coords := _parse_coordinates(near):
-                lat, lon = coords
-            elif _is_relative_location(near):
-                raise ToolError(
-                    f"'{near.strip()}' is a relative location, and this server "
-                    "has no access to the user's location. Ask the user which "
-                    "place to search and pass it as `near` (e.g. 'Portland, OR'), "
-                    "or pass `latitude` and `longitude` directly."
-                )
-            else:
-                matches = await _geocode(near, 1)
-                if not matches:
-                    raise ToolError(
-                        f"Could not find a location for '{near.strip()}'. Try a more "
-                        "specific place name, or pass latitude/longitude directly."
-                    )
-                lat = matches[0]["latitude"]
-                lon = matches[0]["longitude"]
-                center_name = matches[0]["name"]
-        else:
-            raise ToolError(
+        kind, target = _parse_location_input(
+            near,
+            latitude,
+            longitude,
+            missing_error=(
                 "No location given. Provide `near` (a place name) or both "
                 "`latitude` and `longitude`."
-            )
+            ),
+            relative_guidance=(
+                "Ask the user which place to search and pass it as `near` "
+                "(e.g. 'Portland, OR'), or pass `latitude` and `longitude` directly."
+            ),
+        )
+        center_name = None
+        if kind == "coords":
+            lat, lon = target  # type: ignore[misc]
+        elif kind == "osm":
+            match = await _lookup_osm_object(*target)  # type: ignore[misc]
+            lat, lon, center_name = match["latitude"], match["longitude"], match["name"]
+        else:
+            matches = await _geocode(target, 1)  # type: ignore[arg-type]
+            if not matches:
+                raise ToolError(
+                    f"Could not find a location for '{target}'. Try a more "
+                    "specific place name, or pass latitude/longitude directly."
+                )
+            lat = matches[0]["latitude"]
+            lon = matches[0]["longitude"]
+            center_name = matches[0]["name"]
 
         radius = _clamp(radius_m, cfg.default_radius_m, cfg.max_radius_m)
         n = _clamp(limit, cfg.default_nearby_results, cfg.max_nearby_results)
@@ -1140,11 +1124,7 @@ def register(mcp: FastMCP) -> None:
 
         results = []
         for el in elements:
-            if el.get("type") == "node":
-                e_lat, e_lon = el.get("lat"), el.get("lon")
-            else:
-                center = el.get("center") or {}
-                e_lat, e_lon = center.get("lat"), center.get("lon")
+            e_lat, e_lon = _element_coords(el)
             if e_lat is None or e_lon is None:
                 continue
 
