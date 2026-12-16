@@ -180,6 +180,11 @@ def _attachment_root() -> Path | None:
     return Path(raw).expanduser().resolve()
 
 
+_UNREADABLE_ATTACHMENT_ERROR = (
+    "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
+)
+
+
 def _jail_attachment_path(raw: str, root: Path) -> Path:
     """Resolve ``raw`` inside ``root``; reject symlink/absolute escapes.
 
@@ -201,15 +206,11 @@ def _jail_attachment_path(raw: str, root: Path) -> Path:
         except ValueError:
             raise ToolError("Attachment path is outside EMAIL_ATTACHMENT_ROOT.")
         if not resolved.is_file():
-            raise ToolError(
-                "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
-            )
+            raise ToolError(_UNREADABLE_ATTACHMENT_ERROR)
     except ToolError:
         raise
     except (OSError, ValueError, RuntimeError):
-        raise ToolError(
-            "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
-        )
+        raise ToolError(_UNREADABLE_ATTACHMENT_ERROR)
     return resolved
 
 
@@ -249,9 +250,7 @@ def _prepare_attachments(paths: list[str] | None) -> list[dict]:
         except ToolError:
             raise
         except OSError:
-            raise ToolError(
-                "Attachment path is not a readable file inside EMAIL_ATTACHMENT_ROOT."
-            )
+            raise ToolError(_UNREADABLE_ATTACHMENT_ERROR)
         size = len(data)
         if size > cfg.max_attachment_bytes:
             raise ToolError(
@@ -466,14 +465,12 @@ def register(mcp: FastMCP) -> None:
         if not (body or "").strip():
             raise ToolError("`body` must not be empty.")
 
-        to_valid, to_invalid = _normalize_recipients(recipients)
-        cc_valid, cc_invalid = _normalize_recipients(cc)
-        bcc_valid, bcc_invalid = _normalize_recipients(bcc)
-        invalid = (
-            [{"field": "to", "address": a} for a in to_invalid]
-            + [{"field": "cc", "address": a} for a in cc_invalid]
-            + [{"field": "bcc", "address": a} for a in bcc_invalid]
-        )
+        entries: list[dict] = []
+        invalid: list[dict] = []
+        for field_name, raw_list in (("to", recipients), ("cc", cc), ("bcc", bcc)):
+            valid_addrs, invalid_addrs = _normalize_recipients(raw_list)
+            entries.extend({"field": field_name, "address": a} for a in valid_addrs)
+            invalid.extend({"field": field_name, "address": a} for a in invalid_addrs)
 
         reply_to = (reply_to or "").strip() or None
         if reply_to and not _is_valid_address(reply_to):
@@ -484,11 +481,6 @@ def register(mcp: FastMCP) -> None:
                 "`reply_to` is not permitted by EMAIL_ALLOWED_RECIPIENTS."
             )
 
-        entries = (
-            [{"field": "to", "address": a} for a in to_valid]
-            + [{"field": "cc", "address": a} for a in cc_valid]
-            + [{"field": "bcc", "address": a} for a in bcc_valid]
-        )
         entries, duplicate_dropped = _dedupe_address_entries(entries)
         if not entries:
             raise ToolError(

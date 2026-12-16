@@ -552,9 +552,10 @@ def test_rate_limiter_serializes_and_spaces_concurrent_calls(monkeypatch):
         # Advance the limiter's clock so the next waiter computes its own delay.
         clock[0] += seconds
 
+    import time as _time
     clock = [1000.0]
-    monkeypatch.setattr(geo.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(geo.anyio, "sleep", fake_sleep)
+    monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(_anyio, "sleep", fake_sleep)
 
     limiter = geo._RateLimiter()
 
@@ -600,8 +601,10 @@ def test_rate_limiter_holds_slot_until_request_finishes():
 
 
 def test_rate_limiter_disabled_when_interval_zero(monkeypatch):
+    import anyio as _anyio
+
     slept = []
-    monkeypatch.setattr(geo.anyio, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(_anyio, "sleep", lambda s: slept.append(s))
     limiter = geo._RateLimiter()
 
     async def main():

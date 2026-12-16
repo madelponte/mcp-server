@@ -100,6 +100,15 @@ def _visible_sample(soup: BeautifulSoup) -> str:
     return " ".join(soup.get_text(" ", strip=True).split())
 
 
+def _match_soft_404(candidates: list[str]) -> str | None:
+    """Return the first candidate label matching a strong soft-404 pattern."""
+    for candidate in candidates:
+        normalized = " ".join(candidate.split())
+        if _SOFT_404_LABEL.fullmatch(normalized):
+            return normalized[:200]
+    return None
+
+
 def _soft_404_surface(soup: BeautifulSoup) -> str | None:
     """Return the matching title/H1 label when a render is a strong soft 404."""
     candidates = []
@@ -108,11 +117,7 @@ def _soft_404_surface(soup: BeautifulSoup) -> str | None:
     first_h1 = soup.find("h1")
     if first_h1:
         candidates.append(first_h1.get_text(" ", strip=True))
-    for candidate in candidates:
-        normalized = " ".join(candidate.split())
-        if _SOFT_404_LABEL.fullmatch(normalized):
-            return normalized[:200]
-    return None
+    return _match_soft_404(candidates)
 
 
 _MD_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", re.M)
@@ -127,18 +132,38 @@ def _soft_404_markdown_surface(markdown: str, title: str | None = None) -> str |
         if len(match.group(1)) == 1:
             candidates.append(match.group(2))
             break
-    for candidate in candidates:
-        normalized = " ".join(candidate.split())
-        if _SOFT_404_LABEL.fullmatch(normalized):
-            return normalized[:200]
-    return None
+    return _match_soft_404(candidates)
 
 
-def _markdown_metrics(markdown: str, title: str | None = None) -> tuple[str, dict[str, int | float | bool], str | None]:
-    """Compute quality metrics directly from Markdown without HTML DOM parsing."""
-    visible = " ".join(markdown.split())
+def _build_metrics(
+    visible: str,
+    *,
+    paragraphs: int,
+    headings: int,
+    main_content: bool = False,
+    forms: int = 0,
+    interactive: int = 0,
+) -> dict[str, int | float | bool]:
     words = _WORD_RE.findall(visible)
     word_count = len(words)
+    unique_ratio = len({w.lower() for w in words}) / word_count if word_count else 0.0
+    return {
+        "word_count": word_count,
+        "paragraphs": paragraphs,
+        "headings": headings,
+        "main_content": main_content,
+        "forms": forms,
+        "challenge_interactions": interactive,
+        "challenge_language": bool(_CHALLENGE_TERMS.search(visible[:12000])),
+        "unique_word_ratio": round(unique_ratio, 3),
+    }
+
+
+def _markdown_metrics(
+    markdown: str, title: str | None = None
+) -> tuple[str, dict[str, int | float | bool], str | None]:
+    """Compute quality metrics directly from Markdown without HTML DOM parsing."""
+    visible = " ".join(markdown.split())
     headings = len(_MD_HEADING_RE.findall(markdown))
     blocks = re.split(r"\r?\n[ \t]*\r?\n", markdown)
     paragraphs = sum(
@@ -148,20 +173,43 @@ def _markdown_metrics(markdown: str, title: str | None = None) -> tuple[str, dic
         and not _MD_HEADING_RE.match(block.strip())
         and len(_WORD_RE.findall(block)) >= 3
     )
-    challenge_language = bool(_CHALLENGE_TERMS.search(visible[:12000]))
-    unique_ratio = len({w.lower() for w in words}) / word_count if word_count else 0.0
-    soft_404_surface = _soft_404_markdown_surface(markdown, title)
-    metrics: dict[str, int | float | bool] = {
-        "word_count": word_count,
-        "paragraphs": paragraphs,
-        "headings": headings,
-        "main_content": False,
-        "forms": 0,
-        "challenge_interactions": 0,
-        "challenge_language": challenge_language,
-        "unique_word_ratio": round(unique_ratio, 3),
-    }
-    return visible, metrics, soft_404_surface
+    metrics = _build_metrics(visible, paragraphs=paragraphs, headings=headings)
+    return visible, metrics, _soft_404_markdown_surface(markdown, title)
+
+
+def _html_metrics(
+    html: str,
+) -> tuple[str, dict[str, int | float | bool], str | None]:
+    """Parse HTML and compute DOM/content quality metrics."""
+    soup = BeautifulSoup(html, "lxml")
+    visible = _visible_sample(soup)
+    paragraphs = sum(
+        1
+        for p in soup.find_all("p")
+        if len(_WORD_RE.findall(p.get_text(" ", strip=True))) >= 3
+    )
+    headings = len(soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]))
+    main_content = bool(soup.find(["article", "main"]))
+    forms = len(soup.find_all("form"))
+    interactive = sum(
+        1
+        for tag in soup.find_all(["iframe", "form", "input", "button"])
+        if _INTERACTION_ATTR.search(
+            " ".join(
+                str(tag.get(k, ""))
+                for k in ("id", "class", "name", "title", "src", "action")
+            )
+        )
+    )
+    metrics = _build_metrics(
+        visible,
+        paragraphs=paragraphs,
+        headings=headings,
+        main_content=main_content,
+        forms=forms,
+        interactive=interactive,
+    )
+    return visible, metrics, _soft_404_surface(soup)
 
 
 def _deterministic_assessment_with_sample(
@@ -181,48 +229,20 @@ def _deterministic_assessment_with_sample(
     if not html or not html.strip():
         return PageAssessment(PageVerdict.UNUSABLE, 1.0, "empty_render", {"word_count": 0}), None
 
-    is_markdown = "markdown" in (content_type or "").lower()
-    if is_markdown:
+    if "markdown" in (content_type or "").lower():
         visible, metrics, soft_404_surface = _markdown_metrics(html, title=title)
-        word_count = int(metrics["word_count"])
-        paragraphs = int(metrics["paragraphs"])
-        headings = int(metrics["headings"])
-        main_content = False
-        interactive = 0
-        challenge_language = bool(metrics["challenge_language"])
     else:
         try:
-            soup = BeautifulSoup(html, "lxml")
-            visible = _visible_sample(soup)
-            words = _WORD_RE.findall(visible)
-            word_count = len(words)
-            paragraphs = sum(1 for p in soup.find_all("p") if len(_WORD_RE.findall(p.get_text(" ", strip=True))) >= 3)
-            headings = len(soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]))
-            main_content = bool(soup.find(["article", "main"]))
-            forms = len(soup.find_all("form"))
-            interactive = 0
-            for tag in soup.find_all(["iframe", "form", "input", "button"]):
-                attrs = " ".join(
-                    str(tag.get(k, "")) for k in ("id", "class", "name", "title", "src", "action")
-                )
-                if _INTERACTION_ATTR.search(attrs):
-                    interactive += 1
-            challenge_language = bool(_CHALLENGE_TERMS.search(visible[:12000]))
-            unique_ratio = len({w.lower() for w in words}) / word_count if word_count else 0.0
-            soft_404_surface = _soft_404_surface(soup)
+            visible, metrics, soft_404_surface = _html_metrics(html)
         except Exception:
             return PageAssessment(PageVerdict.UNCERTAIN, 0.3, "dom_parse_failed", {}), None
 
-        metrics = {
-            "word_count": word_count,
-            "paragraphs": paragraphs,
-            "headings": headings,
-            "main_content": main_content,
-            "forms": forms,
-            "challenge_interactions": interactive,
-            "challenge_language": challenge_language,
-            "unique_word_ratio": round(unique_ratio, 3),
-        }
+    word_count = int(metrics["word_count"])
+    paragraphs = int(metrics["paragraphs"])
+    headings = int(metrics["headings"])
+    main_content = bool(metrics["main_content"])
+    interactive = int(metrics["challenge_interactions"])
+    challenge_language = bool(metrics["challenge_language"])
     if probe_status is not None:
         metrics["probe_status"] = probe_status
 

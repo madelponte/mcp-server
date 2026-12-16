@@ -8,11 +8,51 @@ safe across multiple event loops (e.g. ``asyncio.run`` in tests) and monkeypatch
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
+import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
+import anyio
 import httpx
+
+
+class RequestQueue:
+    """Serialize async requests with a quiet period between consecutive calls.
+
+    ``space_from="end"`` (default) enforces a quiet period after each call
+    completes; ``space_from="start"`` spaces consecutive request starts while
+    still holding the lock across the call so slow requests cannot overlap.
+    A non-positive delay disables serialization and throttling.
+    """
+
+    def __init__(self, *, space_from: Literal["end", "start"] = "end") -> None:
+        self._lock = anyio.Lock()
+        self._space_from = space_from
+        self._last_at: float | None = None
+
+    async def _wait(self, delay_seconds: float) -> None:
+        if self._last_at is not None:
+            wait = self._last_at + delay_seconds - time.monotonic()
+            if wait > 0:
+                await anyio.sleep(wait)
+
+    @asynccontextmanager
+    async def request_slot(self, delay_seconds: float):
+        if delay_seconds <= 0:
+            yield
+            return
+        async with self._lock:
+            await self._wait(delay_seconds)
+            if self._space_from == "start":
+                self._last_at = time.monotonic()
+                yield
+            else:
+                try:
+                    yield
+                finally:
+                    self._last_at = time.monotonic()
 
 
 class AsyncClientPool:

@@ -50,11 +50,80 @@ DEFAULT_UA = (
 _VALID_TRANSPORTS = frozenset({"streamable-http", "sse", "stdio"})
 _VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"})
 _BRAVE_FRESHNESS_NONE = frozenset({"", "all", "any", "none", "anytime"})
-_BRAVE_FRESHNESS_VALUES = frozenset({"day", "week", "month", "year", "pd", "pw", "pm", "py"})
+_BRAVE_FRESHNESS_TO_API = {
+    "day": "pd",
+    "week": "pw",
+    "month": "pm",
+    "year": "py",
+}
+_BRAVE_API_TO_FRESHNESS = {v: k for k, v in _BRAVE_FRESHNESS_TO_API.items()}
 _BRAVE_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*to\s*(\d{4}-\d{2}-\d{2})$")
 _BRAVE_OPTIONAL_DEFAULT = frozenset({"", "default", "auto", "none"})
-_BRAVE_SAFESEARCH_VALUES = frozenset({"off", "moderate", "strict"})
-_BRAVE_THRESHOLD_VALUES = frozenset({"strict", "balanced", "lenient", "disabled"})
+BRAVE_SAFESEARCH_VALUES = frozenset({"off", "moderate", "strict"})
+BRAVE_THRESHOLD_VALUES = frozenset({"strict", "balanced", "lenient", "disabled"})
+
+
+def parse_brave_country(value: str) -> str:
+    """Validate and normalize a two-letter Brave country code."""
+    country = (value or "").strip().upper()
+    if len(country) == 2 and country.isalpha():
+        return country
+    raise ValueError("country must be a two-letter country code such as 'US'.")
+
+
+def parse_brave_search_lang(value: str) -> str:
+    """Validate and normalize a Brave result-language code."""
+    language = (value or "").strip().lower()
+    if len(language) >= 2 and all(part.isalpha() for part in language.split("-")):
+        return language
+    raise ValueError("search_lang must be a language code such as 'en' or 'zh-hans'.")
+
+
+def parse_brave_freshness(value: str) -> tuple[str, str]:
+    """Validate a Brave freshness filter and return ``(model_value, api_value)``."""
+    normalized = (value or "").strip().lower()
+    if normalized in _BRAVE_FRESHNESS_NONE:
+        return "all", ""
+    if normalized in _BRAVE_FRESHNESS_TO_API:
+        return normalized, _BRAVE_FRESHNESS_TO_API[normalized]
+    if normalized in _BRAVE_API_TO_FRESHNESS:
+        return _BRAVE_API_TO_FRESHNESS[normalized], normalized
+
+    match = _BRAVE_DATE_RANGE_RE.fullmatch(normalized)
+    if match:
+        try:
+            start = date.fromisoformat(match.group(1))
+            end = date.fromisoformat(match.group(2))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid time_range {value!r}: invalid calendar date."
+            ) from exc
+        if start > end:
+            raise ValueError(
+                f"Invalid time_range {value!r}: start date must not follow end date."
+            )
+        start_s, end_s = start.isoformat(), end.isoformat()
+        return f"{start_s} to {end_s}", f"{start_s}to{end_s}"
+
+    raise ValueError(
+        f"Invalid time_range {value!r}. Use day, week, month, year, all, or "
+        "YYYY-MM-DD to YYYY-MM-DD."
+    )
+
+
+def parse_brave_optional_choice(
+    value: str,
+    allowed: set[str] | frozenset[str],
+    name: str,
+) -> str:
+    """Validate an optional Brave enum filter; blank/default/auto/none → ''."""
+    normalized = (value or "").strip().lower()
+    if normalized in _BRAVE_OPTIONAL_DEFAULT:
+        return ""
+    if normalized in allowed:
+        return normalized
+    choices = ", ".join(sorted(allowed))
+    raise ValueError(f"Invalid {name} {value!r}. Use one of: {choices}, or omit it.")
 
 
 class ConfigError(RuntimeError):
@@ -355,56 +424,29 @@ class WebSearchSettings(BaseSection):
     @field_validator("brave_country")
     @classmethod
     def _validate_brave_country(cls, value: str) -> str:
-        country = value.strip().upper()
-        if len(country) == 2 and country.isalpha():
-            return country
-        raise ValueError("must be a two-letter country code such as 'US'")
+        return parse_brave_country(value)
 
     @field_validator("brave_search_lang")
     @classmethod
     def _validate_brave_search_lang(cls, value: str) -> str:
-        language = value.strip().lower()
-        if len(language) >= 2 and all(part.isalpha() for part in language.split("-")):
-            return language
-        raise ValueError("must be a language code such as 'en' or 'zh-hans'")
+        return parse_brave_search_lang(value)
 
     @field_validator("brave_freshness")
     @classmethod
     def _validate_brave_freshness(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if normalized in _BRAVE_FRESHNESS_NONE or normalized in _BRAVE_FRESHNESS_VALUES:
-            return value.strip()
-        match = _BRAVE_DATE_RANGE_RE.fullmatch(normalized)
-        if match:
-            try:
-                start = date.fromisoformat(match.group(1))
-                end = date.fromisoformat(match.group(2))
-            except ValueError as exc:
-                raise ValueError("must contain valid YYYY-MM-DD calendar dates") from exc
-            if start > end:
-                raise ValueError("start date must not follow end date")
-            return f"{start.isoformat()} to {end.isoformat()}"
-        raise ValueError(
-            "must be blank/all, day/week/month/year (or pd/pw/pm/py), "
-            "or YYYY-MM-DD to YYYY-MM-DD"
-        )
+        model_val, api_val = parse_brave_freshness(value)
+        return model_val if api_val else value.strip()
 
     @field_validator("brave_safesearch")
     @classmethod
     def _validate_brave_safesearch(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if normalized in _BRAVE_OPTIONAL_DEFAULT or normalized in _BRAVE_SAFESEARCH_VALUES:
-            return normalized
-        raise ValueError("must be one of: off, moderate, strict, or blank")
+        return parse_brave_optional_choice(value, BRAVE_SAFESEARCH_VALUES, "safesearch")
 
     @field_validator("brave_context_threshold_mode")
     @classmethod
     def _validate_brave_threshold_mode(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if normalized in _BRAVE_OPTIONAL_DEFAULT or normalized in _BRAVE_THRESHOLD_VALUES:
-            return normalized
-        raise ValueError(
-            "must be one of: strict, balanced, lenient, disabled, or blank"
+        return parse_brave_optional_choice(
+            value, BRAVE_THRESHOLD_VALUES, "context_threshold_mode"
         )
     brave_search_count: int = Field(
         20,

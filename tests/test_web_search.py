@@ -114,7 +114,9 @@ def test_brave_request_queue_spaces_concurrent_calls_after_completion(monkeypatc
         sleeps.append(seconds)
         clock[0] += seconds
 
-    monkeypatch.setattr(ws.time, "monotonic", lambda: clock[0])
+    import time as _time
+
+    monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(ws.anyio, "sleep", fake_sleep)
     queue = _BraveRequestQueue()
 
