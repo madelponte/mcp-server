@@ -79,8 +79,11 @@ def parse_brave_search_lang(value: str) -> str:
     raise ValueError("search_lang must be a language code such as 'en' or 'zh-hans'.")
 
 
-def parse_brave_freshness(value: str) -> tuple[str, str]:
-    """Validate a Brave freshness filter and return ``(model_value, api_value)``."""
+def parse_brave_freshness(value: str, name: str = "time_range") -> tuple[str, str]:
+    """Validate a Brave freshness filter and return ``(model_value, api_value)``.
+
+    ``name`` labels the setting in errors: the tool argument by default.
+    """
     normalized = (value or "").strip().lower()
     if normalized in _BRAVE_FRESHNESS_NONE:
         return "all", ""
@@ -96,17 +99,17 @@ def parse_brave_freshness(value: str) -> tuple[str, str]:
             end = date.fromisoformat(match.group(2))
         except ValueError as exc:
             raise ValueError(
-                f"Invalid time_range {value!r}: invalid calendar date."
+                f"Invalid {name} {value!r}: invalid calendar date."
             ) from exc
         if start > end:
             raise ValueError(
-                f"Invalid time_range {value!r}: start date must not follow end date."
+                f"Invalid {name} {value!r}: start date must not follow end date."
             )
         start_s, end_s = start.isoformat(), end.isoformat()
         return f"{start_s} to {end_s}", f"{start_s}to{end_s}"
 
     raise ValueError(
-        f"Invalid time_range {value!r}. Use day, week, month, year, all, or "
+        f"Invalid {name} {value!r}. Use day, week, month, year, all, or "
         "YYYY-MM-DD to YYYY-MM-DD."
     )
 
@@ -434,7 +437,7 @@ class WebSearchSettings(BaseSection):
     @field_validator("brave_freshness")
     @classmethod
     def _validate_brave_freshness(cls, value: str) -> str:
-        model_val, api_val = parse_brave_freshness(value)
+        model_val, api_val = parse_brave_freshness(value, "brave_freshness")
         return model_val if api_val else value.strip()
 
     @field_validator("brave_safesearch")
