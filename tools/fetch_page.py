@@ -15,7 +15,7 @@ content too long to return at once.
 The HTTP fetching this sits on lives in `tools/web_fetch.py`; the HTML→content
 extraction in `tools/web_extract.py`; the YouTube transcript logic in
 `tools/youtube_transcript.py`; Reddit acquisition (OAuth JSON, the Arctic Shift
-archive, RSS, Brave excerpts, oEmbed) in `tools/reddit.py`. The companion `search_web` tool is in
+archive, Brave excerpts, oEmbed) in `tools/reddit.py`. The companion `search_web` tool is in
 `tools/web_search.py`.
 """
 
@@ -48,6 +48,7 @@ from .reddit import (
     expand_reddit_shortlink,
     is_reddit_shortlink,
     is_reddit_url,
+    reddit_coverage,
     reddit_notes,
     reddit_query_text,
     reddit_source_url,
@@ -98,7 +99,9 @@ def _fetch_page_desc(prefix: str) -> str:
         "when the source provides a real fragment. A direct image URL returns the "
         "same explicit placeholder plus any embedded description. A YouTube video "
         "URL is detected automatically and returns the video's "
-        "transcript. The parameters below are optional "
+        "transcript. A Reddit URL returns compacted JSON plus `reddit_source` and "
+        "`reddit_coverage` (\"thread\"|\"listing\"|\"excerpts\"|\"metadata_only\"); "
+        "check coverage before treating it as the full discussion. The parameters below are optional "
         "refinements — omit them all to get the whole page.\n\n"
         "PAGE OUTLINE / SECTION WORKFLOW:\n"
         "For a " + prefix + "search_web result or a user-supplied URL, call this "
@@ -133,7 +136,7 @@ def _fetch_page_desc(prefix: str) -> str:
         "anchor?,citation_url?,query?,"
         "match_count?,match_metadata?,matching_toc?,sections?,truncated?,offset?,"
         "continuation_anchor?,next_offset?,"
-        "content_length?,content_format?,note?} "
+        "content_length?,content_format?,reddit_source?,reddit_coverage?,note?} "
         "(format: "
         "\"youtube_transcript\"|"
         '"markdown"|"text"|"structured"|"section"|"document_text"|"image"|"json").'
@@ -901,20 +904,25 @@ async def _fetch_reddit_payload(
     """
     target = reddit_url or url
     try:
-        fetched, compact, reddit_source, reddit_trace = await acquire_reddit(target)
+        acquisition = await acquire_reddit(target)
     except RedditPostDeletedError as exc:
         raise ToolError(f"{url}: {exc}")
     except Exception as exc:
         detail = _redact_backend_secrets(exc, cfg.reddit_client_secret)
         raise ToolError(f"Fetch failed for {url}: {detail}")
 
-    source_url = reddit_source_url(target, reddit_source, fetched)
+    fetched, compact = acquisition.fetched, acquisition.compact
+    source_url = reddit_source_url(target, acquisition.source, fetched)
     status = fetched.get("status")
     ctype = (fetched.get("content_type") or "").lower()
     payload = {
         "url": source_url,
         **_provenance(url, source_url, status, ctype, fetched.get("via")),
         "format": "json",
+        # What was actually retrieved, independent of format, so a client can
+        # tell metadata or excerpts from a thread without parsing `note`.
+        "reddit_source": acquisition.source,
+        "reddit_coverage": reddit_coverage(acquisition),
     }
     if opts.query:
         # Search a readable rendering (one heading per post/comment/item)
@@ -943,7 +951,7 @@ async def _fetch_reddit_payload(
                 "`query=` (a keyword/phrase or regex).",
             )
     for note in reddit_notes(
-        compact, reddit_source, reddit_trace, debug=debug_enabled()
+        acquisition, query=bool(opts.query), debug=debug_enabled()
     ):
         payload["note"] = _join_note(payload.get("note"), note)
     return payload

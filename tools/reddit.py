@@ -5,15 +5,16 @@ Reddit is no longer a normal web page: anonymous `.json` is refused, old.reddit
 is login-walled, and www.reddit.com HTML sits behind a bot challenge. This
 module acquires Reddit posts, comment trees, and listings through the sources
 that still work, in order: authenticated OAuth JSON (when configured), the
-Arctic Shift archive, RSS (until Reddit actually stops serving it), then, for
-individual posts, Brave search-index excerpts and oEmbed metadata. Every source
-is compacted to one shared shape (`post` + `comments`, or `items`).
+Arctic Shift archive, then, for individual posts, Brave search-index excerpts
+and oEmbed metadata. Every source is compacted to one shared shape (`post` +
+`comments`, or `items`). Reddit's RSS feeds are retired and never requested.
 
 This is not a registered MCP tool. `fetch_page` routes a Reddit content URL
 here (`is_reddit_url`), calls `acquire_reddit`, and applies its usual
 `query=` / `offset` / truncation handling to the result, using
-`reddit_query_text` for `query=` and `reddit_source_url` / `reddit_notes` for
-the payload's URL and model-facing caveats. `RedditPostDeletedError` means the
+`reddit_query_text` for `query=`, `reddit_coverage` for the structured
+`reddit_coverage` field, and `reddit_source_url` / `reddit_notes` for the
+payload's URL and model-facing caveats. `RedditPostDeletedError` means the
 post is gone and no copy survives.
 """
 
@@ -23,20 +24,18 @@ import logging
 import math
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import anyio
 import httpx
-from bs4 import BeautifulSoup
-
 from config import web_search_settings as cfg
 from .cache import TTLCache
 from .http_pool import AsyncClientPool, RequestQueue
 from .serialize import to_json
 from .page_acquire import UnexpectedResourceHTMLError, acquire_page as _acquire_page
-from .web_extract import _markdown_from_soup, _plain_text_from_soup
 from .web_fetch import (
     _NullCookiePolicy,
     _decode_body,
@@ -92,11 +91,11 @@ def _cache_reddit_archive(cache_key: str, result: tuple[dict, Any]) -> None:
 # new Data API access on 2026-10-31 and closes the public API in March 2027.
 # Anonymous access is shrinking: `.json` returns 403, old.reddit redirects
 # logged-out visitors to a login page, www.reddit.com HTML sits behind a
-# "prove your humanity" challenge even for a headless browser. RSS was announced
-# to end on 2026-11-13 but still answered on 2026-11-16, throttled to about one
-# request per minute per IP. The anonymous chain is therefore: the Arctic Shift
-# archive (third-party, near-real-time, posts and listings), then RSS until it
-# actually fails, then (for posts) Brave's search-index excerpts plus official
+# "prove your humanity" challenge even for a headless browser, and RSS feeds
+# are retired (they answer 429 or an empty 404 Atom feed), so they are never
+# requested. The anonymous chain is therefore: the Arctic Shift archive
+# (third-party; its ingestion can lag days behind Reddit, see the freshness
+# check below), then (for posts) Brave's search-index excerpts plus official
 # oEmbed metadata.
 # ---------------------------------------------------------------------------
 
@@ -121,15 +120,6 @@ _REDDIT_CONTENT_HOSTS = frozenset({
 # hosts (i.redd.it, v.redd.it) are ordinary files and are not included.
 _REDDIT_SHORTLINK_HOSTS = frozenset({"redd.it", "www.redd.it"})
 _REDDIT_SHORTLINK_PATH_RE = re.compile(r"^/(?P<id>[a-z0-9]{1,13})/?$", re.I)
-
-# Reddit announced RSS would end on 2026-11-13 but kept serving it past that
-# date, so RSS is gated on observed failures rather than the calendar: a
-# response that is no longer a feed at all (HTML, an empty 403, HTTP 410) marks
-# RSS as retired for this long, so later fetches stop spending a request on it.
-# A 429 is only the per-minute budget, and an Atom-bodied error (a missing
-# subreddit/post, Reddit's search-feed refusal) is a per-URL failure.
-_REDDIT_RSS_RETIRED_TTL_SECONDS = 6 * 3600.0
-_reddit_rss_retired_until = 0.0
 
 # Body/title placeholders Reddit leaves when a post or its text is gone.
 _REDDIT_DELETED_MARKERS = frozenset({"[deleted]", "[removed]"})
@@ -158,6 +148,21 @@ _reddit_oauth_cache = TTLCache(cfg.cache_ttl_seconds, cfg.cache_max_entries)
 
 class RedditPostDeletedError(RuntimeError):
     """The post was deleted/removed and no copy of its content survives."""
+
+
+class RedditAcquisition(NamedTuple):
+    """One Reddit acquisition: what was fetched, from where, and how it went."""
+
+    fetched: dict
+    compact: Any
+    # "oauth", "archive", "brave", or "oembed".
+    source: str
+    trace: list[str]
+    # Archive record types ("posts"/"comments") whose current freshness
+    # observation, if stale, should be surfaced in the note.
+    archive_kinds: tuple[str, ...] = ()
+    # The archive answered but had no copy of the post.
+    archive_missed: bool = False
 
 _REDDIT_POST_ID_RE = re.compile(
     r"^/(?:(?:r|user|u)/[^/]+/)?comments/(?P<id>[a-z0-9]+)(?=/|$)"
@@ -188,12 +193,12 @@ def _invalidate_reddit_token() -> None:
 class _RedditRequestQueue(RequestQueue):
     """Serialize Reddit acquisitions and leave a quiet period between them.
 
-    Reddit's anonymous RSS/HTML endpoints throttle bursts aggressively on hosted
-    IPs. One slot covers the complete fallback chain so concurrent tool calls do
-    not each fan out into RSS, oEmbed, and Brave requests at the same time.
+    Reddit's anonymous endpoints and the archive throttle bursts aggressively on
+    hosted IPs. One slot covers the complete fallback chain so concurrent tool
+    calls do not each fan out into archive, oEmbed, and Brave requests at once.
     """
 
-    async def acquire(self, url: str) -> tuple[dict, Any, str, list[str]]:
+    async def acquire(self, url: str) -> "RedditAcquisition":
         # A cached OAuth or archive result makes no upstream request, so it
         # neither waits for nor consumes the quiet period.
         cached = _reddit_cached_result(url)
@@ -254,45 +259,10 @@ def expand_reddit_shortlink(url: str) -> str | None:
     return f"https://www.reddit.com/comments/{match.group('id').lower()}/"
 
 
-def _reddit_rss_available() -> bool:
-    """Whether RSS has not been observed retired within the latch window."""
-    return time.monotonic() >= _reddit_rss_retired_until
-
-
-def _mark_reddit_rss_retired() -> None:
-    global _reddit_rss_retired_until
-    _reddit_rss_retired_until = time.monotonic() + _REDDIT_RSS_RETIRED_TTL_SECONDS
-
-
-def _rss_response_means_retired(fetched: dict) -> bool:
-    """Whether an RSS response shows Reddit no longer serves feeds at all."""
-    status = fetched.get("status") or 0
-    if status in (400, 404, 429) or status >= 500:
-        # Per-URL bad/missing path, per-minute budget, or transient server/CDN
-        # failure must never trip the process-wide 6-hour RSS retirement latch.
-        return False
-    if status == 410:
-        return True
-    text = (fetched.get("text") or "")[:4096].lower()
-    # Reddit returns Atom even for per-URL errors (404 for an unknown
-    # subreddit/post, 403 for search feeds); anything else is not a feed.
-    return "<feed" not in text and "<rss" not in text
-
-
-def _is_reddit_search_url(url: str) -> bool:
-    segments = [s.lower() for s in _reddit_clean_path(url).split("/") if s]
-    if segments == ["search"]:
-        return True
-    return (
-        len(segments) == 3
-        and segments[0] in {"r", "u", "user"}
-        and segments[2] == "search"
-    )
-
-
 def _reddit_clean_path(url: str) -> str:
     """Strip a Reddit representation suffix and return its canonical path."""
     path = urlparse(url).path or "/"
+    # `.rss` is still stripped so a pasted feed URL maps to its post/listing.
     for suffix in (".json", ".rss"):
         if path.lower().endswith(suffix):
             path = path[: -len(suffix)]
@@ -350,107 +320,14 @@ def _reddit_oauth_url(url: str) -> str:
     return urlunparse(("https", "oauth.reddit.com", path, "", urlencode(params), ""))
 
 
-def _reddit_rss_url(url: str) -> str:
-    """Build a Reddit Atom feed URL for a post or listing.
-
-    Post query parameters such as ``context``, ``sort``, and share-tracking
-    tokens do not change the Atom snapshot. Dropping them gives every variant of
-    one post the same cache key and prevents duplicate anonymous Reddit requests.
-    Listing/search parameters remain significant and are preserved.
-    """
-    parsed = urlparse(url)
-    is_post = _is_reddit_post_url(url)
-    path = _reddit_clean_path(url).rstrip("/")
-    path += "/.rss" if is_post else ".rss"
-    query = "" if is_post else parsed.query
-    return urlunparse(("https", "www.reddit.com", path or "/.rss", "", query, ""))
-
-
 def _reddit_oembed_url(url: str) -> str:
     """Metadata-only fallback when Reddit's post/comments JSON is blocked."""
     p = urlparse(url)
     path = _reddit_clean_path(url)
     # oEmbed identifies the submission from its path. Omitting context/sort/share
-    # parameters canonicalizes the fallback cache key just like the post RSS URL.
+    # parameters canonicalizes the fallback cache key across URL variants.
     post_url = urlunparse((p.scheme or "https", "www.reddit.com", path, "", "", ""))
     return "https://www.reddit.com/oembed?" + urlencode({"url": post_url})
-
-
-def _reddit_fragment_text(fragment: str, base_url: str) -> str:
-    """Render Reddit's HTML-in-XML/body fragment without surrounding chrome."""
-    soup = BeautifulSoup(fragment or "", "lxml")
-    root = soup.select_one(".md") or soup.body or soup
-    if cfg.markdown:
-        return _markdown_from_soup(root, base_url).strip()
-    return _plain_text_from_soup(root).strip()
-
-
-def _compact_reddit_rss(xml: str, url: str) -> dict | None:
-    """Convert a Reddit Atom feed into the compact Reddit result shape."""
-    try:
-        soup = BeautifulSoup(xml, "xml")
-        entries = soup.find_all("entry")
-        if not entries:
-            return None
-
-        parsed_entries = []
-        for entry in entries:
-            id_tag = entry.find("id")
-            author_tag = entry.find("author")
-            name_tag = author_tag.find("name") if author_tag else None
-            author = name_tag.get_text(strip=True) if name_tag else None
-            if author and author.startswith("/u/"):
-                author = author[3:]
-            title_tag = entry.find("title")
-            content_tag = entry.find("content")
-            link_tag = entry.find("link", href=True)
-            updated_tag = entry.find("updated")
-            parsed_entries.append(
-                {
-                    "id": id_tag.get_text(strip=True) if id_tag else None,
-                    "title": title_tag.get_text(" ", strip=True) if title_tag else None,
-                    "author": author,
-                    "url": link_tag.get("href") if link_tag else None,
-                    "body": _reddit_fragment_text(
-                        content_tag.get_text() if content_tag else "", url
-                    ),
-                    "updated": updated_tag.get_text(strip=True) if updated_tag else None,
-                }
-            )
-
-        # A post feed begins with the submission (t3), followed by comments (t1).
-        # Subreddit feeds are all t3 entries, so decide from the URL, not the
-        # first entry's kind.
-        if _is_reddit_post_url(url) and (parsed_entries[0].get("id") or "").startswith("t3_"):
-            first = parsed_entries[0]
-            post = {
-                "title": first["title"],
-                "author": first["author"],
-                "permalink": first["url"],
-                "selftext": first["body"],
-                "created": first["updated"],
-            }
-            comments = [
-                {
-                    "id": item["id"],
-                    "author": item["author"],
-                    "body": item["body"],
-                    "permalink": item["url"],
-                    "created": item["updated"],
-                }
-                for item in parsed_entries[1:]
-                if (item.get("id") or "").startswith("t1_")
-            ]
-            return {
-                "post": post,
-                "comments": comments,
-                "comments_returned": len(comments),
-                "comments_incomplete": True,
-            }
-
-        return {"items": parsed_entries, "items_returned": len(parsed_entries)}
-    except Exception:
-        return None
 
 
 def _compact_reddit_json(data: Any) -> Any:
@@ -845,6 +722,10 @@ class _ArchiveTimeoutError(RuntimeError):
     """The archive's own query timed out; it usually succeeds on a retry."""
 
 
+class _ArchiveMissError(RuntimeError):
+    """The archive answered but holds no copy of the post (not evidence of deletion)."""
+
+
 # The archive's query engine reports an internal timeout ("Timeout. Maybe slow
 # down a bit") on cold queries, as HTTP 422 or as HTTP 200 with `data: null`.
 # Observed on 2026-11-16, an identical request usually succeeded moments later.
@@ -883,6 +764,12 @@ async def _reddit_archive_get(path: str, params: dict) -> tuple[str, Any]:
         return await _reddit_archive_get_once(path, params)
 
 
+def _archive_public_base() -> str:
+    """The archive base URL with any userinfo removed (safe to log or key on)."""
+    base = urlparse(cfg.reddit_archive_api_url.strip().rstrip("/"))
+    return base._replace(netloc=base.netloc.rsplit("@", 1)[-1]).geturl()
+
+
 async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
     base = urlparse(cfg.reddit_archive_api_url.strip().rstrip("/"))
     auth = (
@@ -891,7 +778,7 @@ async def _reddit_archive_get_once(path: str, params: dict) -> tuple[str, Any]:
         else None
     )
     # Use Basic auth separately so neither provenance nor HTTP URLs include userinfo.
-    public_base = base._replace(netloc=base.netloc.rsplit("@", 1)[-1]).geturl()
+    public_base = _archive_public_base()
     request_url = f"{public_base}{path}?{urlencode(params)}"
     headers = {"User-Agent": _ARCHIVE_USER_AGENT, "Accept": "application/json"}
     try:
@@ -940,6 +827,198 @@ def _archive_fetched(request_url: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Archive freshness
+#
+# Arctic Shift is not always near real time: on 2026-12-17 its ingestion stopped
+# for days while older records stayed available. A quiet subreddit, a narrow
+# search, or an old post's `archived_at` cannot tell an outage from a lull, so
+# lag is measured from the newest *global* record of a type ("posts" or
+# "comments"). One observation per (archive endpoint, record type) is cached for
+# `reddit_archive_freshness_check_seconds`; concurrent checks are coalesced and
+# bounded by `reddit_archive_freshness_timeout_seconds`. Checks run only after an
+# archive post miss or for a listing whose newest item is already older than the
+# lag threshold, never on a cache hit. A failed check is cached as "unknown",
+# which never produces a stale or a healthy claim.
+# ---------------------------------------------------------------------------
+
+_ARCHIVE_FRESHNESS_PATHS = {
+    "posts": "/posts/search",
+    "comments": "/comments/search",
+}
+
+
+@dataclass(frozen=True)
+class _FreshnessObservation:
+    checked_at: float  # _freshness_clock() at the check
+    latest_utc: float | None  # newest global record; None = freshness unknown
+
+
+_archive_freshness: dict[tuple[str, str], _FreshnessObservation] = {}
+_archive_freshness_locks: dict[tuple[str, str], anyio.Lock] = {}
+
+
+def _utc_now() -> float:
+    return time.time()
+
+
+def _freshness_clock() -> float:
+    return time.monotonic()
+
+
+def _freshness_enabled() -> bool:
+    return cfg.reddit_archive_freshness_check_seconds > 0 and bool(
+        cfg.reddit_archive_api_url.strip()
+    )
+
+
+def _freshness_key(kind: str) -> tuple[str, str]:
+    return (_archive_public_base(), kind)
+
+
+def _current_archive_freshness(kind: str) -> _FreshnessObservation | None:
+    """The cached observation for ``kind`` if it is still current; no network."""
+    if not _freshness_enabled():
+        return None
+    observation = _archive_freshness.get(_freshness_key(kind))
+    if observation is None:
+        return None
+    if _freshness_clock() - observation.checked_at >= cfg.reddit_archive_freshness_check_seconds:
+        return None
+    return observation
+
+
+async def _probe_archive_latest(kind: str) -> float | None:
+    """Return the newest global ``created_utc`` for ``kind``, or None if unknown."""
+    try:
+        with anyio.fail_after(cfg.reddit_archive_freshness_timeout_seconds):
+            _url, data = await _reddit_archive_get_once(
+                _ARCHIVE_FRESHNESS_PATHS[kind],
+                {"sort": "desc", "limit": 3, "fields": "id,created_utc"},
+            )
+    except Exception as exc:  # includes TimeoutError from fail_after
+        log.info(
+            "Reddit archive %s freshness check failed: %s",
+            kind,
+            _redact_backend_secrets(_reddit_failure_trace("check", exc)),
+        )
+        return None
+    if not isinstance(data, list):
+        return None
+    stamps = [
+        _sort_timestamp(item.get("created_utc"))
+        for item in data
+        if isinstance(item, dict)
+    ]
+    latest = max(stamps, default=0.0)
+    return latest if latest > 0 else None
+
+
+async def _check_archive_freshness(kind: str) -> _FreshnessObservation | None:
+    """Return a current observation for ``kind``, probing the archive at most once.
+
+    Concurrent callers for the same endpoint and type share one probe.
+    """
+    if not _freshness_enabled():
+        return None
+    current = _current_archive_freshness(kind)
+    if current is not None:
+        return current
+    key = _freshness_key(kind)
+    lock = _archive_freshness_locks.setdefault(key, anyio.Lock())
+    async with lock:
+        current = _current_archive_freshness(kind)
+        if current is not None:
+            return current
+        latest = await _probe_archive_latest(kind)
+        observation = _FreshnessObservation(_freshness_clock(), latest)
+        _archive_freshness[key] = observation
+        return observation
+
+
+def _archive_lag_seconds(observation: _FreshnessObservation | None) -> float | None:
+    """Seconds the archive lags real time, or None when freshness is unknown."""
+    if observation is None or observation.latest_utc is None:
+        return None
+    return max(0.0, _utc_now() - observation.latest_utc)
+
+
+def _archive_is_stale(observation: _FreshnessObservation | None) -> bool:
+    lag = _archive_lag_seconds(observation)
+    return lag is not None and lag > cfg.reddit_archive_lag_warning_seconds
+
+
+def _describe_lag(seconds: float) -> str:
+    hours = seconds / 3600
+    if hours < 48:
+        rounded = max(1, round(hours))
+        unit = "hour" if rounded == 1 else "hours"
+        return f"about {rounded} {unit}"
+    return f"about {round(hours / 24, 1):g} days"
+
+
+def _invalidate_contradicted_freshness(kind: str, observed_utc: float) -> None:
+    """Drop a cached observation proved outdated by a newer live archive item.
+
+    A single item is a lower bound, not the global maximum, so we never store
+    it as the global newest timestamp; we only clear an older observation that
+    would otherwise contradict this response.
+    """
+    if not _freshness_enabled() or observed_utc <= 0:
+        return
+    key = _freshness_key(kind)
+    current = _current_archive_freshness(kind)
+    if (
+        current is not None
+        and current.latest_utc is not None
+        and observed_utc > current.latest_utc
+    ):
+        _archive_freshness.pop(key, None)
+
+
+def _max_archive_tree_created_utc(nodes: list[Any]) -> float:
+    """Newest ``created_utc`` across an archive comment tree."""
+    newest = 0.0
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        data = node.get("data") if isinstance(node.get("data"), dict) else None
+        if data is None:
+            continue
+        if node.get("kind") == "t1":
+            newest = max(newest, _sort_timestamp(data.get("created_utc")))
+            replies = data.get("replies")
+            if isinstance(replies, dict):
+                children = (replies.get("data") or {}).get("children")
+                if isinstance(children, list):
+                    stack.extend(children)
+    return newest
+
+
+def _stale_archive_note(kind: str, context: str) -> str | None:
+    """A model-facing lag warning from the current observation (no network)."""
+    observation = _current_archive_freshness(kind)
+    if not _archive_is_stale(observation):
+        return None
+    assert observation is not None and observation.latest_utc is not None
+    singular = "post" if kind == "posts" else "comment"
+    lag = _archive_lag_seconds(observation) or 0.0
+    return (
+        f"Arctic Shift's newest archived {singular} anywhere is from "
+        f"{_iso_utc(observation.latest_utc)} ({_describe_lag(lag)} ago), so the "
+        f"archive is behind real time and {context}"
+    )
+
+
+def _listing_needs_freshness_check(newest: float | None) -> bool:
+    """Whether a listing's newest item is too old to prove the archive is current."""
+    if newest is None or newest <= 0:
+        return True
+    return _utc_now() - newest > cfg.reddit_archive_lag_warning_seconds
+
+
 async def _archive_gather(requests: dict[str, tuple[str, dict]]) -> dict[str, Any]:
     """Run independent archive requests together; failures become exceptions."""
     results: dict[str, Any] = {}
@@ -981,9 +1060,14 @@ async def _fetch_reddit_archive_post(url: str) -> tuple[dict, dict]:
     if isinstance(post_result, Exception):
         raise post_result
     post_url, posts = post_result
-    if not isinstance(posts, list) or not posts or not isinstance(posts[0], dict):
-        raise RuntimeError(f"archive has no copy of post {post_id} yet")
+    if not isinstance(posts, list):
+        raise RuntimeError("expected an array in archive post data")
+    if not posts:
+        raise _ArchiveMissError(f"archive has no copy of post {post_id}")
+    if not isinstance(posts[0], dict):
+        raise RuntimeError("archive returned an unexpected post item")
     post = posts[0]
+    _invalidate_contradicted_freshness("posts", _sort_timestamp(post.get("created_utc")))
     if _reddit_text_gone(post.get("title")) and _reddit_text_gone(post.get("selftext")):
         raise RedditPostDeletedError(_REDDIT_DELETED_MESSAGE)
 
@@ -996,6 +1080,9 @@ async def _fetch_reddit_archive_post(url: str) -> tuple[dict, dict]:
         tree_error = RuntimeError("expected an array in archive comment-tree data")
     else:
         tree = tree_result[1]
+        _invalidate_contradicted_freshness(
+            "comments", _max_archive_tree_created_utc(tree)
+        )
     compact = _compact_reddit_json([
         {"data": {"children": [{"kind": "t3", "data": post}]}},
         {"data": {"children": tree}},
@@ -1109,7 +1196,7 @@ def _archive_listing_cache_key(requests: dict[str, tuple[str, dict]]) -> str:
     ))
 
 
-def _reddit_oauth_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
+def _reddit_oauth_cached(url: str) -> RedditAcquisition | None:
     """Return a cached OAuth result when OAuth is enabled and the URL is cached."""
     if not _reddit_oauth_requested():
         return None
@@ -1117,10 +1204,10 @@ def _reddit_oauth_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
     if cached is None:
         return None
     fetched, compact = cached
-    return fetched, compact, "oauth", ["OAuth JSON succeeded (cached)"]
+    return RedditAcquisition(fetched, compact, "oauth", ["OAuth JSON succeeded (cached)"])
 
 
-def _reddit_cached_result(url: str) -> tuple[dict, Any, str, list[str]] | None:
+def _reddit_cached_result(url: str) -> RedditAcquisition | None:
     """Return any cached Reddit result in priority order (OAuth, then archive)."""
     cached = _reddit_oauth_cached(url)
     if cached is not None:
@@ -1135,7 +1222,7 @@ def _cache_reddit_oauth(url: str, fetched: dict, compact: Any) -> None:
     )
 
 
-def _reddit_archive_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
+def _reddit_archive_cached(url: str) -> RedditAcquisition | None:
     """Return a cached archive acquisition for `url` without any network I/O.
 
     Only used when OAuth is not configured: with OAuth, the authenticated API
@@ -1158,7 +1245,24 @@ def _reddit_archive_cached(url: str) -> tuple[dict, Any, str, list[str]] | None:
         return None
     fetched, compact = cached
     trace = ["OAuth JSON skipped (not configured)", "Archive succeeded (cached)"]
-    return fetched, compact, "archive", trace
+    return RedditAcquisition(
+        fetched, compact, "archive", trace, archive_kinds=_archive_kinds(url, compact)
+    )
+
+
+def _archive_kinds(url: str, compact: Any = None) -> tuple[str, ...]:
+    """Archive record types whose lag would hide newer content for ``url``."""
+    if _is_reddit_post_url(url):
+        if isinstance(compact, dict) and compact.get("comments_unavailable"):
+            return ()
+        return ("comments",)
+    try:
+        kinds = set(_reddit_archive_listing_plan(url)[1])
+    except Exception:
+        return ()
+    if isinstance(compact, dict) and isinstance(compact.get("unavailable"), dict):
+        kinds.difference_update(compact["unavailable"])
+    return tuple(sorted(kinds))
 
 
 def _is_placeholder_text(text: Any) -> bool:
@@ -1246,6 +1350,7 @@ async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
     results = await _archive_gather(requests)
     items: list[tuple[float, dict]] = []
     failures: dict[str, str] = {}
+    newest: dict[str, float] = {}
     request_url = None
     for key, result in results.items():
         if isinstance(result, Exception) or not isinstance(result[1], list):
@@ -1258,11 +1363,25 @@ async def _fetch_reddit_archive_listing(url: str) -> tuple[dict, dict]:
             continue
         request_url = request_url or result[0]
         render = _archive_post_item if key == "posts" else _archive_comment_item
+        newest[key] = 0.0
         for raw in result[1]:
             if isinstance(raw, dict):
-                items.append((_sort_timestamp(raw.get("created_utc")), render(raw)))
+                stamp = _sort_timestamp(raw.get("created_utc"))
+                newest[key] = max(newest[key], stamp)
+                items.append((stamp, render(raw)))
     if request_url is None:
         raise RuntimeError("; ".join(failures.values()))
+    # A live item newer than a cached freshness observation disproves it; drop
+    # it before deciding whether a global probe is needed.
+    for kind, stamp in newest.items():
+        _invalidate_contradicted_freshness(kind, stamp)
+    # A listing whose newest item is old (or empty) may be a quiet page or a
+    # stalled archive; only the global newest record can tell which.
+    stale_kinds = [k for k, stamp in newest.items() if _listing_needs_freshness_check(stamp)]
+    if stale_kinds:
+        async with anyio.create_task_group() as tg:
+            for kind in stale_kinds:
+                tg.start_soon(_check_archive_freshness, kind)
 
     items.sort(key=lambda pair: pair[0], reverse=True)
     rendered = [item for _, item in items[: cfg.reddit_archive_max_listing]]
@@ -1448,14 +1567,6 @@ def reddit_query_text(
     return "\n".join(lines), lookup, searchable
 
 
-def _reddit_rss_post_deleted(compact: dict) -> bool:
-    post = compact.get("post") if isinstance(compact, dict) else None
-    if not isinstance(post, dict) or not _reddit_text_gone(post.get("title")):
-        return False
-    body = (post.get("selftext") or "").strip()
-    return not body or any(body.startswith(marker) for marker in _REDDIT_DELETED_MARKERS)
-
-
 async def _fetch_reddit_brave(url: str, oembed: dict | None) -> tuple[dict, dict]:
     """Return Brave LLM Context excerpts of one Reddit post.
 
@@ -1518,17 +1629,8 @@ async def _fetch_reddit_brave(url: str, oembed: dict | None) -> tuple[dict, dict
     return fetched, compact
 
 
-async def _fetch_reddit_rss(rss_url: str) -> dict:
-    try:
-        return await _acquire_page(rss_url)
-    except UnexpectedResourceHTMLError as exc:
-        # Known feed URLs don't download HTML bodies, but their status still
-        # distinguishes throttling/server errors from definitive non-feeds.
-        return {"status": exc.status, "text": ""}
-
-
-async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]:
-    """Try OAuth JSON -> archive -> RSS -> Brave excerpts -> oEmbed.
+async def _acquire_reddit_unqueued(url: str) -> RedditAcquisition:
+    """Try OAuth JSON -> archive -> Brave excerpts -> oEmbed.
 
     RedditPostDeletedError ends the chain: once a source shows the post's
     content is gone, later sources cannot recover it.
@@ -1547,7 +1649,7 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
             compact = _compact_reddit_json(parsed)
             _cache_reddit_oauth(url, fetched, compact)
             trace.append("OAuth JSON succeeded")
-            return fetched, compact, "oauth", trace
+            return RedditAcquisition(fetched, compact, "oauth", trace)
         except Exception as exc:
             failure = _reddit_failure_trace("OAuth JSON", exc)
             errors.append(failure)
@@ -1555,6 +1657,7 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
     else:
         trace.append("OAuth JSON skipped (not configured)")
 
+    archive_missed = False
     if cfg.reddit_archive_api_url.strip():
         try:
             if is_post:
@@ -1562,59 +1665,26 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
             else:
                 fetched, compact = await _fetch_reddit_archive_listing(url)
             trace.append("Archive succeeded")
-            return fetched, compact, "archive", trace
+            return RedditAcquisition(
+                fetched,
+                compact,
+                "archive",
+                trace,
+                archive_kinds=_archive_kinds(url, compact),
+            )
         except RedditPostDeletedError:
             raise
         except Exception as exc:
             failure = _reddit_failure_trace("Archive", exc)
             errors.append(failure)
             trace.append(failure)
+            if isinstance(exc, _ArchiveMissError):
+                archive_missed = True
+                # A miss is either a lagging archive or a post it never saw;
+                # only the global newest record distinguishes them.
+                await _check_archive_freshness("posts")
     else:
         trace.append("Archive skipped (not configured)")
-
-    if _is_reddit_search_url(url):
-        skipped = "RSS skipped (Reddit refuses anonymous search feeds)"
-        errors.append(skipped)
-        trace.append(skipped)
-    elif not _reddit_rss_available():
-        skipped = "RSS skipped (Reddit recently stopped serving feeds)"
-        errors.append(skipped)
-        trace.append(skipped)
-    else:
-        rss_url = _reddit_rss_url(url)
-        try:
-            fetched = await _fetch_reddit_rss(rss_url)
-            if (
-                fetched.get("status") == 429
-                and cfg.reddit_rate_limit_retry_seconds > 0
-            ):
-                trace.append(
-                    "RSS returned HTTP 429; retrying after "
-                    f"{cfg.reddit_rate_limit_retry_seconds:g}s"
-                )
-                await anyio.sleep(cfg.reddit_rate_limit_retry_seconds)
-                fetched = await _fetch_reddit_rss(rss_url)
-            if _rss_response_means_retired(fetched):
-                _mark_reddit_rss_retired()
-                if fetched.get("status", 0) < 400:
-                    raise RuntimeError("response was not a feed")
-            if fetched.get("status", 0) >= 400:
-                raise RuntimeError(f"HTTP {fetched['status']}")
-            compact = await anyio.to_thread.run_sync(
-                _compact_reddit_rss, fetched.get("text") or "", url
-            )
-            if compact is None:
-                raise RuntimeError("feed contained no Reddit entries")
-            if is_post and _reddit_rss_post_deleted(compact):
-                raise RedditPostDeletedError(_REDDIT_DELETED_MESSAGE)
-            trace.append("RSS succeeded")
-            return fetched, compact, "rss", trace
-        except RedditPostDeletedError:
-            raise
-        except Exception as exc:
-            failure = _reddit_failure_trace("RSS", exc)
-            errors.append(failure)
-            trace.append(failure)
 
     if not is_post:
         errors.append(
@@ -1645,7 +1715,9 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
         try:
             fetched, compact = await _fetch_reddit_brave(url, oembed)
             trace.append("Brave excerpts succeeded")
-            return fetched, compact, "brave", trace
+            return RedditAcquisition(
+                fetched, compact, "brave", trace, archive_missed=archive_missed
+            )
         except Exception as exc:
             failure = _reddit_failure_trace("Brave excerpts", exc)
             errors.append(failure)
@@ -1655,12 +1727,14 @@ async def _acquire_reddit_unqueued(url: str) -> tuple[dict, Any, str, list[str]]
         trace.append(skipped)
 
     if oembed_fetched is not None and oembed is not None:
-        return oembed_fetched, oembed, "oembed", trace
+        return RedditAcquisition(
+            oembed_fetched, oembed, "oembed", trace, archive_missed=archive_missed
+        )
 
     raise RuntimeError("; ".join(errors) or "no Reddit acquisition method succeeded")
 
 
-async def acquire_reddit(url: str) -> tuple[dict, Any, str, list[str]]:
+async def acquire_reddit(url: str) -> RedditAcquisition:
     """Acquire Reddit content through the process-wide anti-burst queue."""
     return await _reddit_request_queue.acquire(url)
 
@@ -1673,51 +1747,158 @@ def reddit_source_url(url: str, source: str, fetched: dict) -> str:
     """The URL fetch_page reports for a Reddit result from `source`."""
     return {
         "oauth": _reddit_oauth_url(url),
-        "rss": _reddit_rss_url(url),
         "oembed": _reddit_oembed_url(url),
     }.get(source) or fetched.get("url") or url
 
 
-def reddit_notes(compact: Any, source: str, trace: list[str], *, debug: bool) -> list[str]:
+def reddit_coverage(acquisition: RedditAcquisition) -> str:
+    """What was retrieved: "thread", "listing", "excerpts", or "metadata_only".
+
+    A "thread" is a snapshot of the post plus the comments the source returned,
+    not a guarantee that every comment was retrieved; the compact result's
+    comments_incomplete / more_children / comments_unavailable say how complete.
+    """
+    if acquisition.source == "brave":
+        return "excerpts"
+    if acquisition.source == "oembed":
+        return "metadata_only"
+    compact = acquisition.compact
+    if isinstance(compact, dict) and "items" in compact:
+        return "listing"
+    return "thread"
+
+
+# Rank of what each source can return, so a rate limit on a source that could
+# have returned *more* than the result is worth a retry, and one on a source
+# that could only have returned less is not.
+_SOURCE_RANK = {"oembed": 1, "brave": 2, "archive": 3, "oauth": 4}
+_TRACE_SOURCE_PREFIXES = (
+    ("OAuth JSON", "oauth"),
+    ("Archive", "archive"),
+    ("Brave excerpts", "brave"),
+    ("oEmbed", "oembed"),
+)
+
+
+def _rate_limited_richer_source(acquisition: RedditAcquisition) -> bool:
+    returned = _SOURCE_RANK.get(acquisition.source, 0)
+    for step in acquisition.trace:
+        if "HTTP 429" not in step:
+            continue
+        for prefix, source in _TRACE_SOURCE_PREFIXES:
+            if step.startswith(prefix) and _SOURCE_RANK[source] > returned:
+                return True
+    return False
+
+
+def _query_scope_note(acquisition: RedditAcquisition) -> str | None:
+    """Say what a `query=` actually searched when coverage is partial."""
+    coverage = reddit_coverage(acquisition)
+    if coverage == "metadata_only":
+        return (
+            "`query` searched only the post's oEmbed metadata (title and "
+            "author); the post body and comments were not retrieved, so a "
+            "missing match does not mean the thread lacks that text."
+        )
+    if coverage == "excerpts":
+        return (
+            "`query` searched only the search-index excerpts; most of "
+            "the thread was not retrieved, so a missing match does not mean "
+            "the thread lacks that text."
+        )
+    compact = acquisition.compact
+    if coverage == "thread" and isinstance(compact, dict):
+        if compact.get("comments_unavailable"):
+            return (
+                "`query` searched only the post; comments could not be "
+                "retrieved and were not searched."
+            )
+        if compact.get("comments_incomplete") or compact.get("more_children"):
+            count = compact.get("comments_returned", 0)
+            label = "comment" if count == 1 else "comments"
+            return (
+                f"`query` searched the post and the {count} {label} "
+                "retrieved; the thread has comments that were not "
+                "retrieved and were not searched."
+            )
+        if "comments_incomplete" in compact and compact["comments_incomplete"] is None:
+            count = compact.get("comments_returned", 0)
+            label = "comment" if count == 1 else "comments"
+            return (
+                f"`query` searched the post and the {count} {label} "
+                "retrieved; whether the thread has additional unarchived "
+                "comments is unknown."
+            )
+    return None
+
+
+def _archive_freshness_notes(acquisition: RedditAcquisition) -> list[str]:
+    """Archive lag and miss caveats, from cached observations only (no network)."""
+    notes: list[str] = []
+    if acquisition.archive_missed:
+        stale = _stale_archive_note(
+            "posts",
+            "this post may simply be newer than its last ingested record.",
+        )
+        notes.append(
+            "The Arctic Shift archive has no copy of this post; that is not "
+            "evidence the post was deleted."
+            + (f" {stale}" if stale else "")
+        )
+        return notes
+    if acquisition.source != "archive":
+        return notes
+    listing = reddit_coverage(acquisition) == "listing"
+    for kind in acquisition.archive_kinds:
+        if listing:
+            context = f"newer {kind} may be missing from this listing."
+        else:
+            context = "newer comments may be missing from this thread."
+        note = _stale_archive_note(kind, context)
+        if note:
+            notes.append(note)
+    return notes
+
+
+def reddit_notes(
+    acquisition: RedditAcquisition, *, query: bool = False, debug: bool = False
+) -> list[str]:
     """Model-facing caveats for a Reddit result, in the order they are shown.
 
-    Covers which source answered (and what that source can omit), any rate
-    limiting seen along the way, and, in debug mode, the redacted fallback trace.
+    Covers which source answered (and what that source can omit), what a
+    `query=` searched when coverage is partial, archive lag, any rate limiting
+    on a source that could have returned more, and, in debug mode, the
+    redacted fallback trace.
     """
+    compact, source, trace = acquisition.compact, acquisition.source, acquisition.trace
     notes: list[str] = []
     if source == "archive":
         notes.append(_archive_note(compact))
-    elif source == "rss":
-        notes.append(
-            "Returned Reddit's RSS feed; it may contain only an initial "
-            "snapshot of the comments."
-        )
     elif source == "brave":
         notes.append(
-            "No full-thread Reddit source (API, archive, or RSS) returned this "
-            "post, so this is search-index "
-            "excerpts of the post from Brave, not the full thread: excerpts "
-            "may omit parts of the post and most comments, and may lag "
-            "recent edits."
+            "Partial result (reddit_coverage: excerpts): no full-thread Reddit "
+            "source (API or archive) returned this post, so this is "
+            "search-index excerpts of the post from Brave, not the full thread: "
+            "excerpts may omit parts of the post and most comments, and may "
+            "lag recent edits."
         )
     elif source == "oembed":
         notes.append(
-            "No full-thread Reddit source (API, archive, or RSS) or "
-            "search-index excerpts were available; "
-            "returning official oEmbed post metadata without the post body "
-            "or comments."
+            "Partial result (reddit_coverage: metadata_only): no full-thread "
+            "Reddit source (API or archive) or search-index excerpts were "
+            "available; returning official oEmbed post metadata without the "
+            "post body or comments."
         )
-    if any("HTTP 429" in step for step in trace):
-        if source == "rss" and any("retrying after" in step for step in trace):
-            notes.append(
-                "Reddit rate-limited the initial RSS request (HTTP 429); "
-                "the automatic retry succeeded."
-            )
-        else:
-            notes.append(
-                "At least one Reddit source was rate-limited (HTTP 429). "
-                "Retry later for a fuller result."
-            )
+    notes.extend(_archive_freshness_notes(acquisition))
+    if query:
+        scope = _query_scope_note(acquisition)
+        if scope:
+            notes.append(scope)
+    if _rate_limited_richer_source(acquisition):
+        notes.append(
+            "A Reddit source that could have returned more was rate-limited "
+            "(HTTP 429). Retry later for a fuller result."
+        )
     if debug:
         notes.append(_redact_backend_secrets(
             "Reddit fallback trace: " + "; ".join(trace) + ".",

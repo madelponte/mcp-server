@@ -86,6 +86,15 @@ FETCH_PAGE_OUTPUT_SCHEMA = {
         "next_offset": {"type": "integer"},
         "content_length": {"type": "integer"},
         "content_format": {"type": "string"},
+        # Reddit results: which source answered and what it covers.
+        "reddit_source": {
+            "type": "string",
+            "enum": ["oauth", "archive", "brave", "oembed"],
+        },
+        "reddit_coverage": {
+            "type": "string",
+            "enum": ["thread", "listing", "excerpts", "metadata_only"],
+        },
         "note": {"type": "string"},
     },
     "required": ["url", "format", "content"],
