@@ -691,7 +691,7 @@ class WebSearchSettings(BaseSection):
         ge=0,
         description=(
             "Minimum quiet period between Reddit fetch_page acquisitions. "
-            "Requests are serialized to reduce archive/RSS/oEmbed throttling; "
+            "Requests are serialized to reduce archive/oEmbed throttling; "
             "0 disables queueing."
         ),
     )
@@ -721,19 +721,37 @@ class WebSearchSettings(BaseSection):
             "subreddit-search listing (the archive API allows at most 100)."
         ),
     )
-    reddit_rate_limit_retry_seconds: float = Field(
-        0.0,
+    reddit_archive_freshness_check_seconds: float = Field(
+        900.0,
         ge=0,
         description=(
-            "Wait this many seconds and retry Reddit RSS once after HTTP 429; "
-            "0 (the default) disables the retry. Anonymous RSS allows about one "
-            "request per minute, so a short wait rarely helps."
+            "How long one observation of the archive's newest global post or "
+            "comment is reused. The check runs only after an archive post miss "
+            "or for a listing whose newest item is older than "
+            "reddit_archive_lag_warning_seconds, never on a cache hit. 0 "
+            "disables freshness checks and lag warnings."
+        ),
+    )
+    reddit_archive_lag_warning_seconds: float = Field(
+        21600.0,
+        gt=0,
+        description=(
+            "Warn that newer Reddit items may be missing when the archive's "
+            "newest global record of that type is older than this."
+        ),
+    )
+    reddit_archive_freshness_timeout_seconds: float = Field(
+        5.0,
+        gt=0,
+        description=(
+            "Time limit for one archive freshness check; a failed or timed-out "
+            "check leaves freshness unknown (no warning either way)."
         ),
     )
     reddit_search_fallback: bool = Field(
         True,
         description=(
-            "When Reddit OAuth, the archive, and RSS are unavailable, return Brave LLM Context "
+            "When Reddit OAuth and the archive are unavailable, return Brave LLM Context "
             "search-index excerpts for a Reddit post (one Brave call per fetch; "
             "requires brave_api_key). False skips straight to oEmbed metadata."
         ),

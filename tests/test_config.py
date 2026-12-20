@@ -535,13 +535,39 @@ def test_reddit_request_delay_must_be_nonnegative():
     assert WebSearchSettings(reddit_request_delay_seconds=0).reddit_request_delay_seconds == 0
 
 
-def test_reddit_rate_limit_retry_must_be_nonnegative():
+def test_reddit_archive_freshness_defaults_and_overrides(tmp_path):
+    defaults = WebSearchSettings()
+    assert defaults.reddit_archive_freshness_check_seconds == 900
+    assert defaults.reddit_archive_lag_warning_seconds == 21600
+    assert defaults.reddit_archive_freshness_timeout_seconds == 5
+    path = write(tmp_path, (
+        "web_search:\n"
+        "  reddit_archive_freshness_check_seconds: 0\n"
+        "  reddit_archive_lag_warning_seconds: 3600\n"
+    ))
+    loaded = load_config(path, env=NO_ENV).web_search
+    assert loaded.reddit_archive_freshness_check_seconds == 0
+    assert loaded.reddit_archive_lag_warning_seconds == 3600
+    env = {"WEB_SEARCH_REDDIT_ARCHIVE_FRESHNESS_TIMEOUT_SECONDS": "2.5"}
+    assert load_config(path, env=env).web_search.reddit_archive_freshness_timeout_seconds == 2.5
+
+
+@pytest.mark.parametrize("field, value", [
+    ("reddit_archive_freshness_check_seconds", -1),
+    ("reddit_archive_lag_warning_seconds", 0),
+    ("reddit_archive_freshness_timeout_seconds", 0),
+])
+def test_reddit_archive_freshness_settings_fail_fast(field, value):
     with pytest.raises(ValidationError):
-        WebSearchSettings(reddit_rate_limit_retry_seconds=-0.1)
-    assert (
-        WebSearchSettings(reddit_rate_limit_retry_seconds=0).reddit_rate_limit_retry_seconds
-        == 0
-    )
+        WebSearchSettings(**{field: value})
+
+
+def test_removed_reddit_rss_retry_setting_only_warns(tmp_path, caplog):
+    path = write(tmp_path, "web_search:\n  reddit_rate_limit_retry_seconds: 3\n")
+    with caplog.at_level("WARNING", logger="config"):
+        loaded = load_config(path, env=NO_ENV).web_search
+    assert not hasattr(loaded, "reddit_rate_limit_retry_seconds")
+    assert "reddit_rate_limit_retry_seconds" in caplog.text
 
 
 def test_reddit_archive_settings_load_from_yaml_and_env(tmp_path):
@@ -564,7 +590,6 @@ def test_reddit_archive_settings_load_from_yaml_and_env(tmp_path):
     assert loaded.reddit_archive_max_listing == 100
     defaults = WebSearchSettings()
     assert defaults.reddit_archive_api_url == "https://arctic-shift.photon-reddit.com/api"
-    assert defaults.reddit_rate_limit_retry_seconds == 0
 
 
 @pytest.mark.parametrize("field, value", [

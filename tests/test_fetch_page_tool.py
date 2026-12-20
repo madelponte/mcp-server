@@ -29,17 +29,20 @@ def disable_fallbacks_and_truncation(monkeypatch):
     monkeypatch.setattr(fp.cfg, "reddit_client_secret", "")
     monkeypatch.setattr(fp.cfg, "reddit_user_agent", "")
     monkeypatch.setattr(fp.cfg, "reddit_request_delay_seconds", 0)
-    monkeypatch.setattr(fp.cfg, "reddit_rate_limit_retry_seconds", 0)
     monkeypatch.setattr(rd, "_reddit_access_token", None)
     monkeypatch.setattr(rd, "_reddit_access_token_expires_at", 0.0)
     monkeypatch.setattr(rd, "_reddit_access_token_credentials", None)
     # Brave and the Arctic Shift archive are opt-in per test (the archive would
-    # otherwise reach the real network); the RSS retirement latch and archive
-    # cache start clean so no test inherits another's state.
+    # otherwise reach the real network); the archive cache and freshness
+    # observations start clean so no test inherits another's state.
     monkeypatch.setattr(fp.cfg, "brave_api_key", "")
     monkeypatch.setattr(fp.cfg, "reddit_search_fallback", True)
     monkeypatch.setattr(fp.cfg, "reddit_archive_api_url", "")
-    monkeypatch.setattr(rd, "_reddit_rss_retired_until", 0.0)
+    monkeypatch.setattr(rd, "_archive_freshness", {})
+    monkeypatch.setattr(rd, "_archive_freshness_locks", {})
+    monkeypatch.setattr(fp.cfg, "reddit_archive_freshness_check_seconds", 900)
+    monkeypatch.setattr(fp.cfg, "reddit_archive_lag_warning_seconds", 21600)
+    monkeypatch.setattr(fp.cfg, "reddit_archive_freshness_timeout_seconds", 5)
     monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(0, 8))
     monkeypatch.setattr(rd, "_reddit_oauth_cache", rd.TTLCache(0, 8))
     monkeypatch.setattr(rd, "_ARCHIVE_TIMEOUT_RETRY_SECONDS", 0)
@@ -543,6 +546,8 @@ def test_reddit_oauth_json_compacted(monkeypatch, tool_fns, patch_httpx):
     out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/x/comments/abc/title")))
     assert out["format"] == "json"
     assert out["via"] == "reddit_oauth"
+    assert out["reddit_source"] == "oauth"
+    assert out["reddit_coverage"] == "thread"
     content = json.loads(out["content"])
     assert content["post"]["title"] == "Post Title"
     assert content["comments"][0]["body"] == "a comment"
@@ -552,26 +557,27 @@ def test_reddit_oauth_json_compacted(monkeypatch, tool_fns, patch_httpx):
     assert requests[1].url.params["raw_json"] == "1"
 
 
-def test_reddit_without_oauth_uses_rss(monkeypatch, tool_fns):
+def test_reddit_never_requests_rss(monkeypatch, tool_fns):
     calls = []
     monkeypatch.setattr(fp.server_settings, "debug", False)
-    rss = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <author><name>/u/poster</name></author><content type="html">&lt;div class="md"&gt;&lt;p&gt;RSS body&lt;/p&gt;&lt;/div&gt;</content>
-      <id>t3_abc</id><link href="https://reddit.com/comments/abc"/><updated>2026-01-01T00:00:00Z</updated><title>RSS title</title>
-    </entry></feed>"""
 
     async def acquire(url):
         calls.append(url)
-        return _fetched(text=rss, content_type="application/atom+xml")
+        return _oembed_fetched()
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
-    out = json.loads(
-        run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
-    )
-    assert calls == ["https://www.reddit.com/r/python/comments/abc/title/.rss"]
-    assert json.loads(out["content"])["post"]["title"] == "RSS title"
-    assert "RSS feed" in out["note"]
-    assert "fallback trace" not in out["note"]
+    for url in (
+        "https://www.reddit.com/r/python/comments/abc/title",
+        "https://www.reddit.com/r/python/comments/abc/title/.rss",
+    ):
+        out = json.loads(run(tool_fns["fetch_page"](url=url)))
+        assert out["reddit_coverage"] == "metadata_only"
+    with pytest.raises(ToolError):
+        run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/"))
+    assert calls and all("/oembed?" in url for url in calls)
+    assert not any(".rss" in url.split("?")[0] for url in calls)
+    assert not hasattr(rd, "_reddit_rss_url")
+    assert not hasattr(rd, "_compact_reddit_rss")
 
 
 def test_reddit_debug_note_traces_and_redacts_fallbacks(monkeypatch, tool_fns):
@@ -582,16 +588,11 @@ def test_reddit_debug_note_traces_and_redacts_fallbacks(monkeypatch, tool_fns):
     monkeypatch.setattr(
         fp.cfg, "reddit_user_agent", "linux:mcp-server:1.0 (by /u/tester)"
     )
-    rss = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <author><name>/u/poster</name></author><content type="html">&lt;div class="md"&gt;&lt;p&gt;RSS body&lt;/p&gt;&lt;/div&gt;</content>
-      <id>t3_abc</id><link href="https://reddit.com/comments/abc"/><updated>2026-01-01T00:00:00Z</updated><title>RSS title</title>
-    </entry></feed>"""
-
     async def oauth_failure(url):
         raise RuntimeError(f"credential {secret} was rejected")
 
     async def acquire(url):
-        return _fetched(text=rss, content_type="application/atom+xml")
+        return _oembed_fetched()
 
     monkeypatch.setattr(rd, "_fetch_reddit_oauth", oauth_failure)
     monkeypatch.setattr(rd, "_acquire_page", acquire)
@@ -600,7 +601,8 @@ def test_reddit_debug_note_traces_and_redacts_fallbacks(monkeypatch, tool_fns):
     )
     assert "Reddit fallback trace:" in out["note"]
     assert "OAuth JSON failed (credential REDACTED was rejected)" in out["note"]
-    assert "RSS succeeded" in out["note"]
+    assert "oEmbed metadata succeeded" in out["note"]
+    assert "RSS" not in out["note"]
     assert secret not in out["note"]
 
 
@@ -641,20 +643,19 @@ def test_reddit_failures_use_oembed_last(monkeypatch, tool_fns):
     out = json.loads(
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
     )
-    assert calls[0].endswith("/.rss")
-    assert "/oembed?" in calls[1]
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert "/oembed?" in calls[0]
     assert json.loads(out["content"])["title"] == "Fallback title"
+    assert out["reddit_source"] == "oembed"
+    assert out["reddit_coverage"] == "metadata_only"
     assert "without the post body or comments" in out["note"]
 
 
-def test_reddit_rss_failure_uses_brave_excerpts(monkeypatch, tool_fns):
+def test_reddit_brave_excerpts_after_oembed(monkeypatch, tool_fns):
     calls = []
 
     async def acquire(url):
         calls.append(url)
-        if url.endswith(".rss"):
-            raise RuntimeError("RSS blocked")
         return _oembed_fetched(title="Exact post title")
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
@@ -679,12 +680,13 @@ def test_reddit_rss_failure_uses_brave_excerpts(monkeypatch, tool_fns):
     out = json.loads(
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
     )
-    assert calls[0].endswith("/.rss")
-    assert "/oembed?" in calls[1]
+    assert len(calls) == 1 and "/oembed?" in calls[0]
     assert queries[0]["query"] == "site:reddit.com r/python Exact post title"
     assert queries[0]["freshness"] == ""
     assert out["url"] == "https://www.reddit.com/r/python/comments/abc/title/"
     assert out["via"] == "brave_llm_context"
+    assert out["reddit_source"] == "brave"
+    assert out["reddit_coverage"] == "excerpts"
     content = json.loads(out["content"])
     assert content["post"] == {
         "title": "Exact post title",
@@ -764,31 +766,7 @@ def test_reddit_search_fallback_can_be_disabled(monkeypatch, tool_fns):
     assert "reddit_search_fallback disabled" in out["note"]
 
 
-def test_reddit_skips_rss_while_retired_latch_is_open(monkeypatch, tool_fns):
-    monkeypatch.setattr(fp.server_settings, "debug", True)
-    rd._mark_reddit_rss_retired()
-    calls = []
-
-    async def acquire(url):
-        calls.append(url)
-        return _oembed_fetched()
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
-    _enable_brave(monkeypatch, [{
-        "url": "https://www.reddit.com/r/python/comments/abc/title/",
-        "title": "t",
-        "snippets": ["excerpt"],
-    }])
-    out = json.loads(
-        run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
-    )
-    assert not any(url.endswith(".rss") for url in calls)
-    assert "RSS skipped (Reddit recently stopped serving feeds)" in out["note"]
-    assert json.loads(out["content"])["excerpts"] == ["excerpt"]
-
-
 def test_reddit_listing_without_sources_points_to_search(monkeypatch, tool_fns):
-    rd._mark_reddit_rss_retired()
     calls = []
 
     async def acquire(url):
@@ -810,7 +788,7 @@ def test_reddit_post_fails_when_every_source_fails(monkeypatch, tool_fns):
     with pytest.raises(ToolError) as exc:
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
     message = str(exc.value)
-    assert "RSS failed (blocked)" in message
+    assert "RSS" not in message
     assert "oEmbed failed (blocked)" in message
     assert "Brave Search not configured" in message
 
@@ -831,54 +809,41 @@ def test_reddit_developer_docs_use_normal_page_fetch(monkeypatch, tool_fns):
     assert "Guide text." in out["content"]
 
 
-def test_reddit_rss_retries_once_after_rate_limit(monkeypatch, tool_fns):
-    monkeypatch.setattr(fp.cfg, "reddit_rate_limit_retry_seconds", 3)
-    calls = []
-    sleeps = []
-    rss = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <id>t3_abc</id><title>RSS title</title>
-    </entry></feed>"""
-
-    async def acquire(url):
-        calls.append(url)
-        if len(calls) == 1:
-            return _fetched(status=429, text="Too Many Requests")
-        return _fetched(text=rss, content_type="application/atom+xml")
-
-    async def sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
-    monkeypatch.setattr(fp.anyio, "sleep", sleep)
-    out = json.loads(
-        run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
-    )
-    assert len(calls) == 2
-    assert sleeps == [3]
-    assert json.loads(out["content"])["post"]["title"] == "RSS title"
-    assert "HTTP 429" in out["note"]
-    assert "automatic retry succeeded" in out["note"]
-
-
-def test_reddit_oembed_reports_rate_limit_without_debug(monkeypatch, tool_fns):
+def test_reddit_oembed_reports_rate_limit_on_richer_source(monkeypatch, tool_fns):
     monkeypatch.setattr(fp.server_settings, "debug", False)
 
     async def acquire(url):
-        if url.endswith("/.rss"):
-            return _fetched(status=429, text="Too Many Requests")
-        if "/oembed?" in url:
-            return _fetched(
-                text=json.dumps({"title": "Fallback title", "provider_name": "reddit"}),
-                content_type="application/json",
-            )
-        raise RuntimeError("blocked")
+        return _fetched(
+            text=json.dumps({"title": "Fallback title", "provider_name": "reddit"}),
+            content_type="application/json",
+        )
+
+    async def brave_query(**kwargs):
+        raise RuntimeError("Brave returned HTTP 429")
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
+    monkeypatch.setattr(fp.cfg, "brave_api_key", "brave-key")
+    monkeypatch.setattr(fp.cfg, "brave_api_url", "https://brave.test/llm/context")
+    monkeypatch.setattr(rd, "_brave_query", brave_query)
     out = json.loads(
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
     )
+    assert out["reddit_coverage"] == "metadata_only"
     assert "HTTP 429" in out["note"]
     assert "Retry later" in out["note"]
+
+
+def test_reddit_rate_limit_on_poorer_source_does_not_suggest_retry():
+    acquisition = rd.RedditAcquisition(
+        {}, {"post": {}, "comments": []}, "archive",
+        ["OAuth JSON skipped (not configured)", "Archive succeeded",
+         "oEmbed failed (HTTP 429)"],
+    )
+    assert not any("Retry later" in n for n in rd.reddit_notes(acquisition))
+    acquisition = acquisition._replace(
+        source="oembed", trace=["Archive failed (HTTP 429)"],
+    )
+    assert any("Retry later" in n for n in rd.reddit_notes(acquisition))
 
 
 # --------------------------- Reddit / Arctic Shift archive ---------------------------
@@ -926,7 +891,7 @@ def _enable_archive(monkeypatch, patch_httpx, routes, *, forbid_acquire=True):
     patch_httpx(handler)
     if forbid_acquire:
         async def acquire(url):
-            raise AssertionError(f"unexpected Reddit/RSS/oEmbed fetch: {url}")
+            raise AssertionError(f"unexpected Reddit/oEmbed fetch: {url}")
 
         monkeypatch.setattr(rd, "_acquire_page", acquire)
     return requests
@@ -1070,29 +1035,37 @@ def test_reddit_archive_copy_without_content_reports_deleted(monkeypatch, tool_f
     assert "deleted or removed" in str(exc.value)
 
 
-def test_reddit_archive_miss_falls_through_to_rss(monkeypatch, tool_fns, patch_httpx):
+def test_reddit_archive_miss_falls_through_to_oembed(monkeypatch, tool_fns, patch_httpx):
     monkeypatch.setattr(fp.server_settings, "debug", True)
-    rss = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <id>t3_abc</id><title>RSS title</title><content type="html">body</content>
-    </entry></feed>"""
-    _enable_archive(monkeypatch, patch_httpx, {
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rd, "_utc_now", lambda: now)
+    requests = _enable_archive(monkeypatch, patch_httpx, {
         "/posts/ids": {"data": []},
         "/comments/tree": {"data": []},
+        # The global newest post is current: the archive is healthy.
+        "/posts/search": {"data": [{"id": "z", "created_utc": now - 60}]},
     }, forbid_acquire=False)
     calls = []
 
     async def acquire(url):
         calls.append(url)
-        return _fetched(text=rss, content_type="application/atom+xml")
+        return _oembed_fetched()
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
     out = json.loads(run(tool_fns["fetch_page"](
         url="https://www.reddit.com/r/python/comments/abc/title"
     )))
-    assert calls == ["https://www.reddit.com/r/python/comments/abc/title/.rss"]
-    assert json.loads(out["content"])["post"]["title"] == "RSS title"
-    assert "Archive failed (archive has no copy of post abc yet)" in out["note"]
-    assert "RSS succeeded" in out["note"]
+    assert len(calls) == 1 and "/oembed?" in calls[0]
+    assert out["reddit_source"] == "oembed"
+    assert out["reddit_coverage"] == "metadata_only"
+    assert "Archive failed (archive has no copy of post abc)" in out["note"]
+    assert "not evidence the post was deleted" in out["note"]
+    assert "behind real time" not in out["note"]
+    freshness = [r for r in requests if r.url.path == "/api/posts/search"]
+    assert len(freshness) == 1
+    assert dict(freshness[0].url.params) == {
+        "sort": "desc", "limit": "3", "fields": "id,created_utc",
+    }
 
 
 @pytest.mark.parametrize("failure, detail", [
@@ -1113,8 +1086,6 @@ def test_reddit_archive_failure_falls_through_to_brave(
     }, forbid_acquire=False)
 
     async def acquire(url):
-        if url.endswith(".rss"):
-            return _fetched(status=429, text="", content_type="")
         return _oembed_fetched()
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
@@ -1126,10 +1097,12 @@ def test_reddit_archive_failure_falls_through_to_brave(
         url="https://www.reddit.com/r/python/comments/abc/title"
     )))
     assert out["via"] == "brave_llm_context"
+    assert out["reddit_coverage"] == "excerpts"
     assert f"Archive failed ({detail})" in out["note"]
-    assert "Retry later" in out["note"]
-    # A 429 is the per-minute budget, not a retirement.
-    assert rd._reddit_rss_available()
+    # Only an archive 429 (a source richer than excerpts) suggests a retry.
+    assert ("Retry later" in out["note"]) is ("HTTP 429" in detail)
+    # An archive error is not a miss; no freshness probe and no miss note.
+    assert "no copy of this post" not in out["note"]
 
 
 def test_reddit_archive_timeout_is_retried_once(monkeypatch, tool_fns, patch_httpx):
@@ -1159,12 +1132,7 @@ def test_reddit_archive_error_body_on_http_error_is_reported(monkeypatch, tool_f
     _enable_archive(monkeypatch, patch_httpx, {
         "/posts/search": lambda r: rd.httpx.Response(
             400, json={"data": None, "error": "'x' is not a valid field"}, request=r),
-    }, forbid_acquire=False)
-
-    async def acquire(url):
-        return _fetched(status=429, text="", content_type="")
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
+    })
     with pytest.raises(ToolError) as exc:
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/"))
     assert "HTTP 400, archive error: 'x' is not a valid field" in str(exc.value)
@@ -1460,8 +1428,13 @@ def test_reddit_archive_user_comments_view(monkeypatch, tool_fns, patch_httpx, s
     out = json.loads(run(tool_fns["fetch_page"](
         url=f"https://www.reddit.com/user/someone/{suffix}"
     )))
-    assert [r.url.path for r in requests] == ["/api/comments/search"]
-    assert requests[0].url.params["author"] == "someone"
+    listing = [r for r in requests if r.url.params.get("author")]
+    assert [r.url.path for r in listing] == ["/api/comments/search"]
+    assert listing[0].url.params["author"] == "someone"
+    # A 1970 newest item triggers one global comment freshness check.
+    assert [r.url.path for r in requests if not r.url.params.get("author")] == [
+        "/api/comments/search"
+    ]
     assert json.loads(out["content"])["items"][0]["text"] == "Comment"
 
 
@@ -1485,121 +1458,26 @@ def test_reddit_archive_user_listing_merges_posts_and_comments(monkeypatch, tool
     assert content["items_returned"] == 2
 
 
-def test_reddit_listing_archive_failure_uses_rss(monkeypatch, tool_fns, patch_httpx):
-    monkeypatch.setattr(fp.server_settings, "debug", True)
-    rss = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <id>t3_p1</id><title>From RSS</title></entry></feed>"""
-    _enable_archive(monkeypatch, patch_httpx, {
-        "/posts/search": lambda r: rd.httpx.Response(503, request=r),
-    }, forbid_acquire=False)
-
-    async def acquire(url):
-        assert url == "https://www.reddit.com/r/python.rss"
-        return _fetched(text=rss, content_type="application/atom+xml")
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
-    out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/")))
-    assert json.loads(out["content"])["items"][0]["title"] == "From RSS"
-    assert "Archive failed (HTTP 503)" in out["note"]
-
-
 def test_reddit_listing_all_sources_fail_points_to_search(monkeypatch, tool_fns, patch_httpx):
     _enable_archive(monkeypatch, patch_httpx, {
         "/posts/search": lambda r: rd.httpx.Response(503, request=r),
-    }, forbid_acquire=False)
-
-    async def acquire(url):
-        return _fetched(status=429, text="", content_type="")
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
+    })
     with pytest.raises(ToolError) as exc:
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/"))
     message = str(exc.value)
     assert "Archive failed (HTTP 503)" in message
-    assert "RSS failed (HTTP 429)" in message
+    assert "RSS" not in message
     assert "site:reddit.com/r/<subreddit>" in message
 
 
-def test_reddit_search_listing_never_requests_search_rss(monkeypatch, tool_fns):
+def test_reddit_search_listing_without_archive_fetches_nothing(monkeypatch, tool_fns):
     async def acquire(url):
-        raise AssertionError("search feeds are refused by Reddit and must not be fetched")
+        raise AssertionError("no Reddit listing source should be fetched")
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
     with pytest.raises(ToolError) as exc:
         run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/search/?q=x"))
-    assert "RSS skipped (Reddit refuses anonymous search feeds)" in str(exc.value)
-
-
-# --------------------------- Reddit / RSS gate and deleted posts ---------------------------
-
-@pytest.mark.parametrize("response", [
-    {"status": 410, "text": "gone", "content_type": "text/plain"},
-    {"status": 200, "text": "<!doctype html><html>login</html>", "content_type": "text/plain"},
-])
-def test_reddit_rss_definitive_failure_opens_latch(monkeypatch, tool_fns, response):
-    calls = []
-
-    async def acquire(url):
-        calls.append(url)
-        if url.endswith(".rss"):
-            return _fetched(**response)
-        return _oembed_fetched()
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
-    url = "https://www.reddit.com/r/python/comments/abc/title"
-    run(tool_fns["fetch_page"](url=url))
-    assert not rd._reddit_rss_available()
-    run(tool_fns["fetch_page"](url=url))
-    assert sum(u.endswith(".rss") for u in calls) == 1
-
-
-@pytest.mark.parametrize("status,available", [(200, False), (410, False), (429, True), (503, True)])
-def test_reddit_rss_html_latch_uses_http_status(
-    monkeypatch, tool_fns, patch_httpx, status, available
-):
-    async def allow(url):
-        assert url == "https://www.reddit.com/r/python.rss"
-
-    def handler(request):
-        assert str(request.url) == "https://www.reddit.com/r/python.rss"
-        return rd.httpx.Response(status, html="<html>Not an Atom feed</html>", request=request)
-
-    monkeypatch.setattr(pa, "_assert_url_allowed", allow)
-    patch_httpx(handler)
-    detail = f"HTTP {status}" if status >= 400 else "response was not a feed"
-    with pytest.raises(ToolError) as exc:
-        run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/"))
-    assert f"RSS failed ({detail})" in str(exc.value)
-    assert rd._reddit_rss_available() is available
-
-
-def test_reddit_rss_atom_404_does_not_open_latch(monkeypatch, tool_fns):
-    async def acquire(url):
-        if url.endswith(".rss"):
-            return _fetched(status=404, text="<?xml version='1.0'?><feed></feed>",
-                            content_type="application/atom+xml")
-        return _oembed_fetched()
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
-    run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
-    assert rd._reddit_rss_available()
-
-
-def test_reddit_rss_deleted_post_reports_deleted(monkeypatch, tool_fns):
-    rss = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <id>t3_abc</id><title>[deleted]</title><content type="html">[removed] &lt;br/&gt;</content>
-    </entry></feed>"""
-    calls = []
-
-    async def acquire(url):
-        calls.append(url)
-        return _fetched(text=rss, content_type="application/atom+xml")
-
-    monkeypatch.setattr(rd, "_acquire_page", acquire)
-    with pytest.raises(ToolError) as exc:
-        run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/comments/abc/title"))
-    assert "deleted or removed" in str(exc.value)
-    assert len(calls) == 1  # no oEmbed/Brave after a definitive answer
+    assert "site:reddit.com/r/<subreddit>" in str(exc.value)
 
 
 @pytest.mark.parametrize("oembed", [
@@ -1611,8 +1489,6 @@ def test_reddit_oembed_deleted_post_reports_deleted(monkeypatch, tool_fns, oembe
     queries = _enable_brave(monkeypatch, [])
 
     async def acquire(url):
-        if url.endswith(".rss"):
-            return _fetched(status=429, text="", content_type="")
         return oembed
 
     monkeypatch.setattr(rd, "_acquire_page", acquire)
@@ -2175,3 +2051,462 @@ def test_reddit_shortlink_without_post_id_is_an_error(monkeypatch, tool_fns, bad
     monkeypatch.setattr(fp, "_acquire_page", no_browser)
     with pytest.raises(ToolError, match="Unsupported Reddit shortlink"):
         run(tool_fns["fetch_page"](url=bad))
+
+
+# --------------------------- Reddit coverage fields ---------------------------
+
+def test_reddit_coverage_on_thread_query_and_offset(monkeypatch, tool_fns, patch_httpx):
+    monkeypatch.setattr(fp.cfg, "max_page_chars", 200)
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": [_archive_post()]},
+        "/comments/tree": {"data": _archive_tree(20)},
+    })
+    url = "https://www.reddit.com/r/python/comments/abc/title"
+    first = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert (first["reddit_source"], first["reddit_coverage"]) == ("archive", "thread")
+    assert first["format"] == "json"
+    nxt = json.loads(run(tool_fns["fetch_page"](url=url, offset=first["next_offset"])))
+    assert (nxt["reddit_source"], nxt["reddit_coverage"]) == ("archive", "thread")
+    q = json.loads(run(tool_fns["fetch_page"](url=url, query="comment 3")))
+    assert q["format"] == "text"
+    assert (q["reddit_source"], q["reddit_coverage"]) == ("archive", "thread")
+    # A complete thread needs no "what was searched" caveat.
+    assert "were not searched" not in (q.get("note") or "")
+
+
+def test_reddit_listing_coverage(monkeypatch, tool_fns, patch_httpx):
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rd, "_utc_now", lambda: now)
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/search": {"data": [
+            {"id": "p1", "title": "Fresh", "subreddit": "python", "created_utc": now - 60},
+        ]},
+    })
+    out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/")))
+    assert out["reddit_coverage"] == "listing"
+
+
+def test_reddit_link_only_post_is_a_thread(monkeypatch, tool_fns, patch_httpx):
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": [_archive_post(
+            selftext="", url="https://example.com/article", num_comments=0,
+        )]},
+        "/comments/tree": {"data": []},
+    })
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title"
+    )))
+    assert out["reddit_coverage"] == "thread"
+    content = json.loads(out["content"])
+    assert content["post"]["url"] == "https://example.com/article"
+    assert content["comments_incomplete"] is False
+
+
+def test_reddit_query_on_incomplete_thread_says_what_was_searched(
+    monkeypatch, tool_fns, patch_httpx
+):
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": [_archive_post(num_comments=9)]},
+        "/comments/tree": {"data": _archive_tree(2)},
+    })
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title", query="zebra",
+    )))
+    assert out["match_count"] == 0
+    assert out["reddit_coverage"] == "thread"
+    assert "the 2 comments retrieved" in out["note"]
+    assert "were not searched" in out["note"]
+
+
+def test_reddit_metadata_only_query_does_not_claim_thread_search(monkeypatch, tool_fns):
+    async def acquire(url):
+        return _oembed_fetched(title="Oembed title")
+
+    monkeypatch.setattr(rd, "_acquire_page", acquire)
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title", query="body phrase",
+    )))
+    assert out["match_count"] == 0
+    assert out["reddit_coverage"] == "metadata_only"
+    assert out["reddit_source"] == "oembed"
+    assert "searched only the post's oEmbed metadata" in out["note"]
+    assert "does not mean the thread lacks that text" in out["note"]
+
+
+def test_reddit_excerpt_query_scope_note(monkeypatch, tool_fns):
+    async def acquire(url):
+        return _oembed_fetched()
+
+    monkeypatch.setattr(rd, "_acquire_page", acquire)
+    _enable_brave(monkeypatch, [{
+        "url": "https://www.reddit.com/r/python/comments/abc/title/",
+        "title": "t", "snippets": ["an excerpt about horses"],
+    }])
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title", query="horses",
+    )))
+    assert out["match_count"] == 1
+    assert out["reddit_coverage"] == "excerpts"
+    assert "searched only the search-index excerpts" in out["note"]
+
+
+# --------------------------- Reddit archive freshness ---------------------------
+
+_NOW = 1_800_000_000.0  # 2027-01-15T08:00:00Z
+
+
+def _freshness_env(monkeypatch, patch_httpx, *, newest_post, newest_comment=None,
+                   listing=None, global_status=200, clock=None):
+    """Archive mock with a controllable global-newest record and clocks."""
+    clock = clock if clock is not None else [0.0]
+    monkeypatch.setattr(rd, "_utc_now", lambda: _NOW)
+    monkeypatch.setattr(rd, "_freshness_clock", lambda: clock[0])
+    state = {"newest_post": newest_post, "newest_comment": newest_comment,
+             "global_status": global_status}
+
+    def search(kind):
+        def handler(request):
+            params = dict(request.url.params)
+            if params.get("fields") == "id,created_utc" and "subreddit" not in params \
+                    and "author" not in params:
+                if state["global_status"] != 200:
+                    return rd.httpx.Response(state["global_status"], request=request)
+                stamp = state[f"newest_{kind}"]
+                return rd.httpx.Response(
+                    200, json={"data": [{"id": "g", "created_utc": stamp}]},
+                    request=request,
+                )
+            return rd.httpx.Response(200, json={"data": listing or []}, request=request)
+        return handler
+
+    requests = _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/search": search("post"),
+        "/comments/search": search("comment"),
+        "/posts/ids": {"data": []},
+        "/comments/tree": {"data": []},
+    }, forbid_acquire=False)
+
+    async def acquire(url):
+        return _oembed_fetched()
+
+    monkeypatch.setattr(rd, "_acquire_page", acquire)
+    return requests, state, clock
+
+
+def _global_checks(requests, kind="posts"):
+    return [
+        r for r in requests
+        if r.url.path == f"/api/{kind}/search"
+        and r.url.params.get("fields") == "id,created_utc"
+    ]
+
+
+def test_reddit_stale_archive_miss_warns_with_timestamp(monkeypatch, tool_fns, patch_httpx):
+    stalled = _NOW - 3 * 86400
+    _freshness_env(monkeypatch, patch_httpx, newest_post=stalled)
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title"
+    )))
+    assert out["reddit_coverage"] == "metadata_only"
+    assert "not evidence the post was deleted" in out["note"]
+    assert "2027-01-12T08:00:00Z" in out["note"]
+    assert "about 3 days ago" in out["note"]
+    assert "behind real time" in out["note"]
+
+
+def test_reddit_stale_listing_warns_and_keeps_warning_on_cache_hit(
+    monkeypatch, tool_fns, patch_httpx
+):
+    monkeypatch.setattr(rd, "_reddit_archive_cache", rd.TTLCache(300, 8))
+    stalled = _NOW - 2 * 86400
+    requests, _state, _clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=stalled,
+        listing=[{"id": "p1", "title": "Old", "subreddit": "python",
+                  "created_utc": stalled - 100}],
+    )
+    url = "https://www.reddit.com/r/python/new/"
+    out = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert out["reddit_coverage"] == "listing"
+    assert "2027-01-13T08:00:00Z" in out["note"]
+    assert "newer posts may be missing from this listing" in out["note"]
+    before = len(requests)
+    cached = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert len(requests) == before  # cache hit: no network, not even a probe
+    assert "newer posts may be missing from this listing" in cached["note"]
+
+
+def test_reddit_quiet_subreddit_on_healthy_archive_has_no_warning(
+    monkeypatch, tool_fns, patch_httpx
+):
+    requests, _state, _clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=_NOW - 30,
+        listing=[{"id": "p1", "title": "Ancient", "subreddit": "quiet",
+                  "created_utc": _NOW - 90 * 86400}],
+    )
+    out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/quiet/")))
+    assert len(_global_checks(requests)) == 1
+    assert "behind real time" not in out["note"]
+
+
+def test_reddit_fresh_listing_skips_freshness_probe(monkeypatch, tool_fns, patch_httpx):
+    requests, _state, _clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=_NOW - 3 * 86400,
+        listing=[{"id": "p1", "title": "New", "subreddit": "python",
+                  "created_utc": _NOW - 600}],
+    )
+    out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/")))
+    assert _global_checks(requests) == []
+    assert "behind real time" not in out["note"]
+
+
+def test_reddit_failed_freshness_probe_is_unknown(monkeypatch, tool_fns, patch_httpx):
+    requests, _state, _clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=None, global_status=503,
+    )
+    url = "https://www.reddit.com/r/python/comments/abc/title"
+    out = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert "not evidence the post was deleted" in out["note"]
+    assert "behind real time" not in out["note"]
+    # The unknown result is cached too: no re-probe within the check interval.
+    run(tool_fns["fetch_page"](url=url))
+    assert len(_global_checks(requests)) == 1
+
+
+def test_reddit_freshness_probe_timeout_is_unknown(monkeypatch):
+    monkeypatch.setattr(fp.cfg, "reddit_archive_api_url", _ARCHIVE)
+    monkeypatch.setattr(fp.cfg, "reddit_archive_freshness_timeout_seconds", 0.01)
+
+    async def slow(path, params):
+        await rd.anyio.sleep(1)
+
+    monkeypatch.setattr(rd, "_reddit_archive_get_once", slow)
+    observation = run(rd._check_archive_freshness("posts"))
+    assert observation is not None and observation.latest_utc is None
+    assert not rd._archive_is_stale(observation)
+
+
+def test_reddit_freshness_recovery_clears_warning(monkeypatch, tool_fns, patch_httpx):
+    requests, state, clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=_NOW - 2 * 86400,
+    )
+    url = "https://www.reddit.com/r/python/comments/abc/title"
+    assert "behind real time" in json.loads(run(tool_fns["fetch_page"](url=url)))["note"]
+    state["newest_post"] = _NOW - 30
+    # Within the interval the stale observation stands.
+    clock[0] += 899
+    assert "behind real time" in json.loads(run(tool_fns["fetch_page"](url=url)))["note"]
+    clock[0] += 2
+    out = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert "behind real time" not in out["note"]
+    assert len(_global_checks(requests)) == 2
+
+
+def test_reddit_freshness_checks_are_coalesced(monkeypatch):
+    monkeypatch.setattr(fp.cfg, "reddit_archive_api_url", _ARCHIVE)
+    calls = []
+
+    async def probe(path, params):
+        calls.append(path)
+        await rd.anyio.sleep(0.01)
+        return "u", [{"id": "g", "created_utc": 123.0}]
+
+    monkeypatch.setattr(rd, "_reddit_archive_get_once", probe)
+
+    async def many():
+        results = []
+
+        async def one():
+            results.append(await rd._check_archive_freshness("posts"))
+
+        async with rd.anyio.create_task_group() as tg:
+            for _ in range(5):
+                tg.start_soon(one)
+        return results
+
+    results = run(many())
+    assert calls == ["/posts/search"]
+    assert {r.latest_utc for r in results} == {123.0}
+
+
+def test_reddit_freshness_disabled_makes_no_probe(monkeypatch, tool_fns, patch_httpx):
+    monkeypatch.setattr(fp.cfg, "reddit_archive_freshness_check_seconds", 0)
+    requests, _state, _clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=_NOW - 9 * 86400,
+    )
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title"
+    )))
+    assert _global_checks(requests) == []
+    assert "behind real time" not in out["note"]
+
+
+def test_reddit_archived_thread_uses_comment_freshness(monkeypatch, tool_fns, patch_httpx):
+    """A served thread warns about missing newer comments only when a comment
+    observation is already current; it never probes on its own."""
+    monkeypatch.setattr(rd, "_utc_now", lambda: _NOW)
+    monkeypatch.setattr(rd, "_freshness_clock", lambda: 0.0)
+    requests = _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": [_archive_post()]},
+        "/comments/tree": {"data": _archive_tree(1)},
+    })
+    url = "https://www.reddit.com/r/python/comments/abc/title"
+    out = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert out["reddit_coverage"] == "thread"
+    assert "behind real time" not in out["note"]
+    assert {r.url.path for r in requests} == {"/api/posts/ids", "/api/comments/tree"}
+    monkeypatch.setattr(
+        rd, "_archive_freshness",
+        {(_ARCHIVE, "comments"): rd._FreshnessObservation(0.0, _NOW - 86400)},
+    )
+    out = json.loads(run(tool_fns["fetch_page"](url=url)))
+    assert "newer comments may be missing from this thread" in out["note"]
+    assert "2027-01-14T08:00:00Z" in out["note"]
+
+
+def test_reddit_live_fresh_listing_clears_contradicted_stale_observation(
+    monkeypatch, tool_fns, patch_httpx
+):
+    """A live listing item newer than the cached stale observation clears it
+    rather than emitting a self-contradictory lag warning."""
+    listing_items: list[dict] = []
+    requests, _state, _clock = _freshness_env(
+        monkeypatch, patch_httpx, newest_post=_NOW - 3 * 86400,
+        listing=listing_items,
+    )
+    # Seed a stale observation via an archive miss.
+    miss = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title"
+    )))
+    assert "behind real time" in miss["note"]
+    assert len(_global_checks(requests)) == 1
+
+    # Ingestion recovers and a live listing returns a post from 30s ago.
+    listing_items.append({
+        "id": "p2", "title": "Just posted", "subreddit": "python",
+        "created_utc": _NOW - 30,
+    })
+    out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/r/python/new/")))
+    assert out["reddit_coverage"] == "listing"
+    assert "behind real time" not in out["note"]
+    assert len(_global_checks(requests)) == 1
+    assert rd._current_archive_freshness("posts") is None
+
+
+def test_reddit_live_fresh_comment_clears_contradicted_stale_observation(
+    monkeypatch, tool_fns, patch_httpx
+):
+    monkeypatch.setattr(rd, "_utc_now", lambda: _NOW)
+    monkeypatch.setattr(rd, "_freshness_clock", lambda: 0.0)
+    monkeypatch.setattr(
+        rd, "_archive_freshness",
+        {(_ARCHIVE, "comments"): rd._FreshnessObservation(0.0, _NOW - 2 * 86400)},
+    )
+    tree = [{
+        "kind": "t1",
+        "data": {"author": "c0", "score": 1, "body": "fresh", "created_utc": _NOW - 60},
+    }]
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": [_archive_post(created_utc=_NOW - 3600)]},
+        "/comments/tree": {"data": tree},
+    })
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title"
+    )))
+    assert "behind real time" not in out["note"]
+    assert rd._current_archive_freshness("comments") is None
+
+
+@pytest.mark.parametrize("bad_data", [None, "unexpected", [123]])
+def test_reddit_malformed_archive_post_data_is_not_a_miss(
+    monkeypatch, tool_fns, patch_httpx, bad_data
+):
+    requests = _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": {"data": bad_data},
+        "/comments/tree": {"data": []},
+    }, forbid_acquire=False)
+
+    async def acquire(url):
+        return _oembed_fetched()
+
+    monkeypatch.setattr(rd, "_acquire_page", acquire)
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title"
+    )))
+    assert out["reddit_coverage"] == "metadata_only"
+    assert "not evidence the post was deleted" not in out["note"]
+    assert _global_checks(requests) == []
+
+
+def test_reddit_query_scope_notes_for_unavailable_unknown_and_more_children(
+    monkeypatch, tool_fns, patch_httpx
+):
+    stage = {"mode": "unavailable"}
+
+    def post_handler(request):
+        post = (
+            _archive_post()
+            if stage["mode"] == "unavailable"
+            else _archive_post(num_comments=0, _meta=None)
+        )
+        return rd.httpx.Response(200, json={"data": [post]}, request=request)
+
+    def tree_handler(request):
+        if stage["mode"] == "unavailable":
+            return rd.httpx.Response(503, request=request)
+        return rd.httpx.Response(200, json={"data": _archive_tree(1)}, request=request)
+
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/ids": post_handler,
+        "/comments/tree": tree_handler,
+    })
+
+    # 1. Comment tree failed: comments_unavailable -> says only the post was searched.
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title", query="zebra",
+    )))
+    assert "searched only the post; comments could not be retrieved" in out["note"]
+
+    # 2. First-ingest snapshot (comments_incomplete is None): warns completeness is unknown.
+    stage["mode"] = "unknown"
+    out = json.loads(run(tool_fns["fetch_page"](
+        url="https://www.reddit.com/r/python/comments/abc/title", query="zebra",
+    )))
+    assert "the 1 comment retrieved" in out["note"]
+    assert "unarchived comments is unknown" in out["note"]
+
+    # 3. OAuth thread with more_children even without num_comments.
+    acquisition = rd.RedditAcquisition(
+        {}, {"post": {"title": "T"}, "comments": [], "comments_returned": 0, "more_children": 5},
+        "oauth", ["OAuth JSON succeeded"],
+    )
+    notes = rd.reddit_notes(acquisition, query=True)
+    assert any("were not searched" in n for n in notes)
+
+
+def test_reddit_describe_lag_singular_and_plural():
+    assert rd._describe_lag(1800) == "about 1 hour"
+    assert rd._describe_lag(3600) == "about 1 hour"
+    assert rd._describe_lag(7200) == "about 2 hours"
+    assert rd._describe_lag(48 * 3600) == "about 2 days"
+
+
+def test_reddit_partial_user_overview_skips_stale_note_for_failed_kind(
+    monkeypatch, tool_fns, patch_httpx
+):
+    monkeypatch.setattr(rd, "_utc_now", lambda: _NOW)
+    monkeypatch.setattr(rd, "_freshness_clock", lambda: 0.0)
+    monkeypatch.setattr(
+        rd, "_archive_freshness",
+        {(_ARCHIVE, "comments"): rd._FreshnessObservation(0.0, _NOW - 2 * 86400)},
+    )
+    _enable_archive(monkeypatch, patch_httpx, {
+        "/posts/search": {"data": [
+            {"id": "p1", "title": "Fresh post", "subreddit": "python",
+             "created_utc": _NOW - 60},
+        ]},
+        "/comments/search": lambda r: rd.httpx.Response(503, request=r),
+    })
+    out = json.loads(run(tool_fns["fetch_page"](url="https://www.reddit.com/user/someone/")))
+    assert out["reddit_coverage"] == "listing"
+    assert "comments" in json.loads(out["content"])["unavailable"]
+    assert "newer comments may be missing" not in out["note"]

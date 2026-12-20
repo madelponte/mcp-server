@@ -19,13 +19,11 @@ from tools.fetch_page import (
 )
 from tools.reddit import (
     _reddit_oauth_url,
-    _reddit_rss_url,
     _reddit_oembed_url,
     _reddit_post_id,
     _reddit_search_query,
     is_reddit_url,
     _compact_reddit_json,
-    _compact_reddit_rss,
 )
 
 
@@ -296,15 +294,6 @@ def test_reddit_representation_urls():
     assert oauth.startswith("https://oauth.reddit.com/")
     assert "raw_json=1" in oauth
     assert "limit=500" in oauth
-    assert _reddit_rss_url(url).endswith("/title/.rss")
-    assert "context=" not in _reddit_rss_url(url)
-
-
-def test_reddit_listing_representation_urls():
-    url = "https://old.reddit.com/r/python/search?q=asyncio&restrict_sr=1"
-    assert _reddit_rss_url(url) == (
-        "https://www.reddit.com/r/python/search.rss?q=asyncio&restrict_sr=1"
-    )
 
 
 def test_reddit_oembed_url_uses_post_url_not_json_endpoint():
@@ -366,50 +355,6 @@ def test_reddit_search_query_stays_within_brave_limits():
     query = _reddit_search_query(url, " ".join(["word"] * 200))
     assert len(query.split()) <= 75
     assert len(query) <= 600
-
-
-def test_reddit_rss_retired_latch_opens_and_expires(monkeypatch):
-    clock = [1000.0]
-    monkeypatch.setattr(rd.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(rd, "_reddit_rss_retired_until", 0.0)
-    assert rd._reddit_rss_available()
-    rd._mark_reddit_rss_retired()
-    assert not rd._reddit_rss_available()
-    clock[0] += rd._REDDIT_RSS_RETIRED_TTL_SECONDS
-    assert rd._reddit_rss_available()
-
-
-@pytest.mark.parametrize("fetched, retired", [
-    ({"status": 429, "text": ""}, False),
-    ({"status": 503, "text": "<html>down</html>"}, False),
-    # Per-URL 400/404 HTML errors must not poison the global 6-hour RSS latch.
-    ({"status": 404, "text": ""}, False),
-    ({"status": 404, "text": "<html>Not Found</html>"}, False),
-    ({"status": 400, "text": ""}, False),
-    # Reddit answers unknown subreddits/posts and search feeds with Atom errors.
-    ({"status": 404, "text": "<?xml version='1.0'?><feed xmlns='x'></feed>"}, False),
-    ({"status": 403, "text": "<?xml version='1.0'?><feed xmlns='x'></feed>"}, False),
-    ({"status": 200, "text": "<feed><entry/></feed>"}, False),
-    ({"status": 410, "text": "<feed></feed>"}, True),
-    ({"status": 403, "text": "<html>blocked</html>"}, True),
-    ({"status": 403, "text": ""}, True),
-    ({"status": 200, "text": "<!doctype html><html></html>"}, True),
-])
-def test_rss_response_means_retired(fetched, retired):
-    assert rd._rss_response_means_retired(fetched) is retired
-
-
-@pytest.mark.parametrize("url, expected", [
-    ("https://www.reddit.com/r/python/search?q=x", True),
-    ("https://www.reddit.com/search/?q=x", True),
-    ("https://www.reddit.com/user/alice/search?q=x", True),
-    ("https://www.reddit.com/r/python/", False),
-    ("https://www.reddit.com/r/search/", False),
-    ("https://www.reddit.com/u/search/", False),
-    ("https://www.reddit.com/r/python/comments/abc/search/", False),
-])
-def test_is_reddit_search_url(url, expected):
-    assert rd._is_reddit_search_url(url) is expected
 
 
 # --------------------------- archive listing plan ---------------------------
@@ -641,21 +586,6 @@ def test_compact_reddit_json_compacts_oauth_listing():
     text, lookup, _searchable = rd.reddit_query_text(compact)
     assert "Python 3.15 released" in text
     assert lookup["item-1"]["citation_url"] == "https://www.reddit.com/r/Python/comments/p1/python_315/"
-
-
-def test_compact_reddit_rss_extracts_post_and_comments(monkeypatch):
-    monkeypatch.setattr(fp.cfg, "markdown", False)
-    xml = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
-      <entry><author><name>/u/poster</name></author><content type="html">&lt;div class="md"&gt;&lt;p&gt;post body&lt;/p&gt;&lt;/div&gt;</content><id>t3_abc</id><link href="https://reddit.com/comments/abc"/><updated>2026-01-01T00:00:00Z</updated><title>Post title</title></entry>
-      <entry><author><name>/u/commenter</name></author><content type="html">&lt;div class="md"&gt;&lt;p&gt;comment body&lt;/p&gt;&lt;/div&gt;</content><id>t1_def</id><link href="https://reddit.com/comments/abc/def"/><updated>2026-01-01T01:00:00Z</updated><title>Comment</title></entry>
-    </feed>"""
-    out = _compact_reddit_rss(xml, "https://www.reddit.com/comments/abc")
-    assert out["post"]["title"] == "Post title"
-    assert out["post"]["selftext"] == "post body"
-    assert out["comments"][0]["author"] == "commenter"
-    assert out["comments"][0]["body"] == "comment body"
-    assert out["comments_returned"] == 1
-    assert out["comments_incomplete"] is True
 
 
 # --------------------------- _provenance ---------------------------
