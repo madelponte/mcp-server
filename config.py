@@ -224,9 +224,6 @@ class ToolSettings(BaseSection):
     find_nearby_places_enabled: bool = Field(
         True, description="Register the find_nearby_places tool."
     )
-    send_email_enabled: bool = Field(
-        True, description="Register the send_email tool."
-    )
 
 
 class ServerSettings(BaseSection):
@@ -1081,102 +1078,6 @@ class GeocodingSettings(BaseSection):
     )
 
 
-class EmailSettings(BaseSection):
-    """Send-only SMTP settings (``email:``)."""
-
-    _env_prefix = "EMAIL_"
-    _list_join_fields = frozenset({"allowed_recipients"})
-
-    smtp_host: str = Field(
-        "smtp.gmail.com",
-        description="SMTP server hostname. Default is Gmail; change to use another provider.",
-    )
-    smtp_port: int = Field(
-        465, ge=1, le=65535,
-        description=(
-            "SMTP server port. 465 for implicit SSL (use_ssl=true), 587 for "
-            "STARTTLS (use_ssl=false)."
-        ),
-    )
-    username: str = Field(
-        "",
-        description=(
-            "SMTP login username — for Gmail, your full email address "
-            "(e.g. you@gmail.com). Required for the tool to work."
-        ),
-    )
-    password: str = Field(
-        "",
-        description=(
-            "SMTP login password. For Gmail this MUST be a 16-character App "
-            "Password (not your normal account password); requires 2-Step "
-            "Verification enabled on the account. Required for the tool to work."
-        ),
-    )
-    from_address: str = Field(
-        "",
-        description=(
-            "Address the mail is sent From. Defaults to `username` when blank. "
-            "For Gmail this must be your own address (or a verified alias) or the "
-            "send is rejected."
-        ),
-    )
-    from_name: str = Field(
-        "",
-        description="Optional display name shown in the From header (e.g. 'My Bot').",
-    )
-    use_ssl: bool = Field(
-        True,
-        description=(
-            "True → connect with implicit SSL/TLS (SMTP_SSL, typically port 465). "
-            "False → connect plaintext then upgrade with STARTTLS (typically port 587)."
-        ),
-    )
-    timeout_seconds: float = Field(
-        30.0, gt=0, description="Timeout for connecting to and talking to the SMTP server, in seconds."
-    )
-    max_recipients: int = Field(
-        25, ge=1,
-        description=(
-            "Maximum number of recipient addresses a single send_email call will "
-            "send to; addresses past this are dropped and reported, not sent."
-        ),
-    )
-    max_attachments: int = Field(
-        5, ge=0,
-        description=(
-            "Maximum number of file attachments a single send_email call will "
-            "include; extra attachment paths are rejected."
-        ),
-    )
-    max_attachment_bytes: int = Field(
-        10485760, ge=1,
-        description=(
-            "Maximum size in bytes for each individual email attachment "
-            "(default 10 MiB)."
-        ),
-    )
-    allowed_recipients: str = Field(
-        "",
-        description=(
-            "Comma/space-separated (or YAML list of) allowlist entries: recipient addresses and/or "
-            "domains (e.g. 'you@example.com, example.com, @corp.com'). When "
-            "set, To/Cc/Bcc/Reply-To outside the list are rejected. Blank "
-            "allows any address — set this on any network-exposed server."
-        ),
-    )
-    attachment_root: str = Field(
-        "",
-        description=(
-            "Directory the send_email tool may read attachments from. Blank "
-            "disables attachments entirely so a prompt-injected model cannot "
-            "exfiltrate local files. Relative attachment paths are resolved "
-            "inside this directory; absolute paths must stay within it, and "
-            "symlink escapes are rejected."
-        ),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Section registry, file discovery, and loading
 # ---------------------------------------------------------------------------
@@ -1191,7 +1092,6 @@ SECTIONS: dict[str, type[BaseSection]] = {
     "wolfram": WolframSettings,
     "youtube": YouTubeSettings,
     "geocoding": GeocodingSettings,
-    "email": EmailSettings,
 }
 
 
@@ -1207,7 +1107,6 @@ class AppConfig(BaseModel):
     wolfram: WolframSettings = Field(default_factory=WolframSettings)
     youtube: YouTubeSettings = Field(default_factory=YouTubeSettings)
     geocoding: GeocodingSettings = Field(default_factory=GeocodingSettings)
-    email: EmailSettings = Field(default_factory=EmailSettings)
 
 
 def _normalize_key(key: Any) -> str:
@@ -1508,4 +1407,3 @@ stock_settings = CONFIG.stock
 wolfram_settings = CONFIG.wolfram
 youtube_settings = CONFIG.youtube
 geocoding_settings = CONFIG.geocoding
-email_settings = CONFIG.email

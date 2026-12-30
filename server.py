@@ -1,8 +1,8 @@
 """
 MCP server entrypoint.
 
-Bundles Agentic Web Search, Stock Data, Wolfram Alpha, Geocoding & Place
-Search, and send-only Email tools into a single MCP server. (YouTube video
+Bundles Agentic Web Search, Stock Data, Wolfram Alpha, and Geocoding & Place
+Search tools into a single MCP server. (YouTube video
 transcripts are served by the fetch_page tool rather than a standalone tool.)
 
 Configuration comes from one YAML file (see config.py and
@@ -31,7 +31,6 @@ from tools import (
     stock_data,
     wolfram_alpha,
     geocoding,
-    email,
     web_fetch,
     reddit,
     page_quality,
@@ -78,14 +77,13 @@ def build_server() -> FastMCP:
         instructions=(
             "Tools for web search & page fetching (fetch_page also returns YouTube "
             "video transcripts), stock market data, Wolfram Alpha computations, "
-            "geocoding & nearby place search (OpenStreetMap), and sending email.\n\n"
+            "and geocoding & nearby place search (OpenStreetMap).\n\n"
             "Scripting/codemode clients receive each MCP CallToolResult with the "
             "payload as native structuredContent as well as JSON text. Inspect "
             "isError before using structuredContent. Independent read-only calls "
             "may be run in parallel and filtered before their output reaches the "
             "model; preserve dependent workflows such as search_web → fetch_page "
-            "and outline → section. send_email is side-effecting: never call it "
-            "speculatively or retry it automatically."
+            "and outline → section."
         ),
     )
 
@@ -109,7 +107,6 @@ def build_server() -> FastMCP:
             tool_settings.find_nearby_places_enabled,
             geocoding.register,
         ),
-        ("send_email", tool_settings.send_email_enabled, email.register),
     )
     for tool_name, enabled, register in registrations:
         if enabled:

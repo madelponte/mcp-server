@@ -39,7 +39,6 @@ tools:
   get_company_data_enabled: true
   query_wolfram_alpha_enabled: true
   find_nearby_places_enabled: true
-  send_email_enabled: true
 
 server:
   host: "0.0.0.0"
@@ -397,41 +396,3 @@ geocoding:
   # Place data changes slowly, so a long TTL is safe and eases the rate limits.
   cache_ttl_seconds: 86400
   cache_max_entries: 256
-
-# ------------------------------- Email ---------------------------------------
-# Send-only tool. Defaults target Gmail, which requires an APP PASSWORD, not your
-# normal password: enable 2-Step Verification, create one at
-# https://myaccount.google.com/apppasswords, and put the 16-character value in
-# password below.
-email:
-  smtp_host: smtp.gmail.com
-  # 465 with SSL (use_ssl: true) or 587 with STARTTLS (use_ssl: false).
-  smtp_port: 465
-  use_ssl: true
-  # Your full Gmail address and 16-character App Password. Both are required for
-  # the tool to work.
-  username: ""
-  password: ""
-  # From address (defaults to username when blank). For Gmail it must be your own
-  # address or a verified alias. from_name is the optional display name.
-  from_address: ""
-  from_name: ""
-  timeout_seconds: 30
-  # Max recipients one send_email call will deliver to; extras are dropped and
-  # reported rather than sent. A guard against an unbounded fan-out.
-  max_recipients: 25
-  # Max local files per call, and max bytes each may be.
-  max_attachments: 5
-  max_attachment_bytes: 10485760
-  # Recipient allowlist (addresses and/or domains, e.g. you@example.com,
-  # example.com, @corp.com). When set, To/Cc/Bcc/Reply-To outside it are
-  # rejected. Blank allows ANY address — set this on any network-exposed server so
-  # a prompt-injected model cannot mail arbitrary people. List or string.
-  # allowed_recipients:
-  #   - you@example.com
-  #   - corp.com
-  allowed_recipients: ""
-  # Directory attachments may be read from. Blank disables attachments entirely,
-  # so a prompt-injected model cannot exfiltrate local files. Relative paths are
-  # resolved inside it; absolute paths and symlink escapes are rejected.
-  attachment_root: ""

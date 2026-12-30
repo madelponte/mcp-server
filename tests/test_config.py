@@ -16,7 +16,6 @@ from pydantic import ValidationError
 
 import config
 from config import (
-    EmailSettings,
     GeocodingSettings,
     ServerSettings,
     ToolSettings,
@@ -71,7 +70,7 @@ def test_no_file_anywhere_yields_defaults_not_an_error(monkeypatch, tmp_path):
     "env",
     [
         {"MCP_PORT": "9123", "MCP_TRANSPORT": "stdio", "MCP_AUTH_TOKEN": "test-token"},
-        {"SEND_EMAIL_ENABLED": "false", "WEB_SEARCH_BRAVE_API_KEY": "test-key"},
+        {"SEARCH_WEB_ENABLED": "false", "WEB_SEARCH_BRAVE_API_KEY": "test-key"},
     ],
 )
 def test_bootstrap_without_file_applies_environment(monkeypatch, tmp_path, env):
@@ -84,7 +83,7 @@ def test_bootstrap_without_file_applies_environment(monkeypatch, tmp_path, env):
         assert loaded.server.transport == "stdio"
         assert loaded.server.auth_configured
     else:
-        assert loaded.tools.send_email_enabled is False
+        assert loaded.tools.search_web_enabled is False
         assert loaded.web_search.brave_api_key == "test-key"
 
 
@@ -144,7 +143,7 @@ def test_sections_are_optional_and_partial(tmp_path):
     loaded = load_config(path, env=NO_ENV)
     assert loaded.wolfram.app_id == "ABC123"
     assert loaded.wolfram.default_units == WolframSettings().default_units
-    assert loaded.email.smtp_port == EmailSettings().smtp_port
+    assert loaded.geocoding.max_radius_m == GeocodingSettings().max_radius_m
 
 
 def test_missing_section_still_applies_env_overrides(tmp_path):
@@ -174,9 +173,7 @@ def test_comma_separated_settings_accept_a_yaml_list(tmp_path):
         "    - https://one.example/api\n"
         "    - https://two.example/api\n"
         "youtube:\n"
-        "  default_languages: [en, de]\n"
-        "email:\n"
-        "  allowed_recipients: [you@example.com, corp.com]\n",
+        "  default_languages: [en, de]\n",
     )
     loaded = load_config(path, env=NO_ENV)
     assert loaded.web_search.ssrf_allowlist == "localhost,10.0.0.0/8"
@@ -185,7 +182,6 @@ def test_comma_separated_settings_accept_a_yaml_list(tmp_path):
         == "https://one.example/api,https://two.example/api"
     )
     assert loaded.youtube.default_languages == "en,de"
-    assert loaded.email.allowed_recipients == "you@example.com,corp.com"
 
 
 def test_unknown_keys_warn_but_do_not_block_startup(tmp_path, caplog):
@@ -240,7 +236,7 @@ def test_recursive_yaml_is_a_config_error(tmp_path):
 
 def test_non_utf8_yaml_is_a_config_error(tmp_path):
     path = tmp_path / "config.yaml"
-    path.write_bytes(b"email:\n  password: secret-\xff\n")
+    path.write_bytes(b"wolfram:\n  app_id: secret-\xff\n")
     with pytest.raises(config.ConfigError, match="UTF-8") as excinfo:
         load_config(path, env=NO_ENV)
     assert "secret-" not in "".join(traceback.format_exception(excinfo.value))
@@ -252,7 +248,7 @@ def test_non_utf8_yaml_is_a_config_error(tmp_path):
         "youtube: {default_languages: [en, no]}",
         "geocoding: {overpass_fallback_urls: [null]}",
         "web_search: {ssrf_allowlist: [{host: localhost}]}",
-        "email: {allowed_recipients: [123]}",
+        "youtube: {default_languages: [123]}",
     ],
 )
 def test_list_settings_reject_non_string_items(tmp_path, body):
@@ -307,8 +303,8 @@ def test_blank_env_var_is_treated_as_unset(tmp_path):
 
 
 def test_tool_flags_are_env_overridable(tmp_path):
-    loaded = load_config(write(tmp_path, ""), env={"SEND_EMAIL_ENABLED": "false"})
-    assert loaded.tools.send_email_enabled is False
+    loaded = load_config(write(tmp_path, ""), env={"SEARCH_WEB_ENABLED": "false"})
+    assert loaded.tools.search_web_enabled is False
 
 
 def test_nested_list_settings_are_yaml_only(tmp_path):
@@ -439,8 +435,8 @@ def test_legacy_token_matching_a_named_entry_is_not_duplicated(tmp_path):
     "body",
     [
         'server: {auth_tokens: [{name: client, token: "SECRET_MARKER_é"}]}',
-        'email: {password: [SECRET_MARKER]}',
-        'email:\n  password: "SECRET_MARKER\n',
+        'wolfram: {app_id: [SECRET_MARKER]}',
+        'wolfram:\n  app_id: "SECRET_MARKER\n',
         'server: {auth_token: "SECRET_MARKER_é"}',
     ],
 )
@@ -452,7 +448,7 @@ def test_configuration_error_tracebacks_do_not_expose_secrets(tmp_path, body):
 
 def test_yaml_syntax_error_keeps_line_location(tmp_path):
     with pytest.raises(config.ConfigError, match=r"line \d+, column \d+"):
-        load_config(write(tmp_path, 'email:\n  password: "unfinished\n'), env=NO_ENV)
+        load_config(write(tmp_path, 'wolfram:\n  app_id: "unfinished\n'), env=NO_ENV)
 
 
 def test_invalid_value_error_names_the_file_and_setting(tmp_path):
@@ -664,10 +660,18 @@ def test_tika_ocr_config_is_validated_and_env_overridable(tmp_path):
     assert loaded.web_search.tika_ocr_retry is False
 
 
-def test_email_allowlist_and_attachment_root_default_empty():
-    settings = EmailSettings()
-    assert settings.allowed_recipients == ""
-    assert settings.attachment_root == ""
+def test_removed_email_config_only_warns(tmp_path, caplog):
+    """Older config files with legacy email settings still start cleanly."""
+    path = write(
+        tmp_path,
+        "tools:\n  send_email_enabled: true\nemail:\n  smtp_host: smtp.gmail.com\n",
+    )
+    with caplog.at_level("WARNING", logger="config"):
+        loaded = load_config(path, env=NO_ENV)
+    assert not hasattr(loaded, "email")
+    assert not hasattr(loaded.tools, "send_email_enabled")
+    assert "send_email_enabled" in caplog.text
+    assert "unknown section 'email'" in caplog.text
 
 
 def test_zero_context_caps_are_rejected():
@@ -689,7 +693,6 @@ def test_tool_flags_default_to_enabled():
             "get_company_data_enabled",
             "query_wolfram_alpha_enabled",
             "find_nearby_places_enabled",
-            "send_email_enabled",
         )
     )
 
@@ -709,7 +712,6 @@ def test_every_section_is_registered_and_prefix_unique():
         "wolfram",
         "youtube",
         "geocoding",
-        "email",
     }
     assert len(set(prefixes)) == len(prefixes)
     assert all(issubclass(cls, config.BaseSection) for cls in config.SECTIONS.values())
@@ -724,7 +726,6 @@ def test_module_singletons_match_the_loaded_config():
     assert config.wolfram_settings is config.CONFIG.wolfram
     assert config.youtube_settings is config.CONFIG.youtube
     assert config.geocoding_settings is config.CONFIG.geocoding
-    assert config.email_settings is config.CONFIG.email
 
 
 # Fields the example cannot show uncommented: a blank bearer token is rejected at

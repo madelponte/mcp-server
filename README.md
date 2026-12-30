@@ -1,10 +1,9 @@
 # openwebui-tools MCP server
 
-A single [MCP](https://modelcontextprotocol.io) server that bundles five tool
+A single [MCP](https://modelcontextprotocol.io) server that bundles four tool
 groups (originally written for Open WebUI), so they can be used from any
 MCP-capable client (Claude Desktop, IDEs, custom agents, Open WebUI's MCP
-support, etc.). `fetch_page` doubles as a YouTube transcript fetcher, and the
-email tool is send-only.
+support, etc.). `fetch_page` doubles as a YouTube transcript fetcher.
 
 Built on [FastMCP v4](https://github.com/jlowin/fastmcp). The
 default transport is **streamable-http**, so the server is reachable over the
@@ -20,16 +19,15 @@ container.
 | **Stock Data**         | `get_company_data`                    |
 | **Wolfram Alpha**      | `query_wolfram_alpha`                 |
 | **Place Search**       | `find_nearby_places`                  |
-| **Email**              | `send_email`                          |
 
 Each tool can be independently omitted from MCP registration with a flag in the
 config file's `tools:` section. For example, set `search_web_enabled: false` and
 `fetch_page_enabled: false` to replace those two with third-party tools. The
 available flags are `search_web_enabled`, `fetch_page_enabled`,
-`get_company_data_enabled`, `query_wolfram_alpha_enabled`,
-`find_nearby_places_enabled`, and `send_email_enabled` (as environment
-variables: `SEARCH_WEB_ENABLED`, `FETCH_PAGE_ENABLED`, …). All default to `true`;
-restart the server after changing them.
+`get_company_data_enabled`, `query_wolfram_alpha_enabled`, and
+`find_nearby_places_enabled` (as environment variables: `SEARCH_WEB_ENABLED`,
+`FETCH_PAGE_ENABLED`, …). All default to `true`; restart the server after
+changing them.
 
 Every tool is context-budget aware: list/range parameters are **maximums**, not
 fixed amounts. The model can request less per call, and anything above the
@@ -67,8 +65,7 @@ return pages
 The client-side server name determines the `mcp__<server>__<tool>` identifier.
 Keep dependent calls ordered (`search_web` before fetching its URLs, or a page
 outline before a section), and use `Promise.allSettled()` when partial success is
-useful. `send_email` is a real, non-idempotent side effect: never invoke it
-speculatively, in a parallel fan-out, or as an automatic retry. Pi exposure
+useful. Pi exposure
 (`codemode`, `deferred`, `direct`, or `hidden`) is configured in Pi's `mcp.json`;
 the server needs no Pi-specific setting.
 
@@ -365,7 +362,7 @@ cp config.example.yaml config.yaml
 
 [config.example.yaml](https://github.com/madelponte/mcp-server/blob/main/config.example.yaml)
 lists every setting with its default and a comment. Keep `config.yaml` out of git
-(it is `.gitignored`) — it holds API keys, the SMTP password, and the bearer
+(it is `.gitignored`) — it holds API keys and the bearer
 tokens that gate the HTTP transports.
 
 Where the file is read from, first match wins:
@@ -393,14 +390,13 @@ Settings are grouped into one section per tool group:
 | `wolfram:`   | `query_wolfram_alpha`                    | `WOLFRAM_`    |
 | `youtube:`   | transcript retrieval inside `fetch_page` | `YOUTUBE_`    |
 | `geocoding:` | `find_nearby_places`                     | `GEO_`        |
-| `email:`     | `send_email`                             | `EMAIL_`      |
 
 Precedence for any single value is **process environment variable → YAML file →
 built-in default**. The variable name is the section's prefix plus the key in
 upper case, so the pre-YAML names keep working and a secret can stay out of the
 mounted file: `web_search.brave_api_key` ⇄ `WEB_SEARCH_BRAVE_API_KEY`,
-`geocoding.max_radius_m` ⇄ `GEO_MAX_RADIUS_M`, `tools.send_email_enabled` ⇄
-`SEND_EMAIL_ENABLED`. A variable set to an **empty** value counts as unset, so a
+`geocoding.max_radius_m` ⇄ `GEO_MAX_RADIUS_M`, `tools.search_web_enabled` ⇄
+`SEARCH_WEB_ENABLED`. A variable set to an **empty** value counts as unset, so a
 stale `FOO=` inherited from a shell or image layer cannot wipe a YAML value.
 Nested/list settings such as `server.auth_tokens` are YAML-only.
 
@@ -421,8 +417,8 @@ About the format:
   older release still starts a newer server. Duplicate keys (including alternate
   case/hyphen spellings) are rejected instead of silently overwriting settings.
 - Settings that took comma-separated lists also accept YAML lists:
-  `geocoding.overpass_fallback_urls`, `web_search.ssrf_allowlist`,
-  `email.allowed_recipients`, `youtube.default_languages`. Entries must be
+  `geocoding.overpass_fallback_urls`, `web_search.ssrf_allowlist`, and
+  `youtube.default_languages`. Entries must be
   strings; quote language codes such as `"no"` that YAML interprets as booleans.
 - **Quote words YAML reads as booleans**: `brave_safesearch: "off"`, not
   `brave_safesearch: off`. Bare `off`/`on`/`yes`/`no`/`true`/`false` are boolean
@@ -445,12 +441,6 @@ Key things to set:
 - `web_search.reddit_search_fallback` — when OAuth and the archive are unavailable, return Brave search-index excerpts for a Reddit post (default `true`; one Brave call per fetch, needs `brave_api_key`). `false` falls back straight to oEmbed metadata.
 - `web_search.ssrf_allowlist` — optional; hosts/IPs/CIDRs that `fetch_page` may reach despite the SSRF guard's default block on non-public addresses (e.g. a local page you host). Empty by default (all private/loopback/link-local targets blocked).
 - `geocoding.user_agent` — set a descriptive User-Agent (ideally with contact info) as required by Nominatim's usage policy. Also set `nominatim_email` to a contact address (recommended by the policy so they can reach you before blocking on heavy use). Self-hosters should also set `nominatim_url` / `overpass_url`, clear `overpass_fallback_urls` when queries must stay private, and set `min_request_interval_seconds: 0`.
-- `email.username` / `email.password` — required for `send_email`. For Gmail,
-  `password` must be a 16-character App Password, not the normal account
-  password. `from_address`, `from_name`, SMTP host/port/TLS, timeout, and
-  recipient/attachment caps are configurable. Set `email.allowed_recipients`
-  (addresses and/or domains) on any network-exposed server. Attachments stay off
-  until `email.attachment_root` points at a directory the tool may read.
 - `web_search.max_concurrent_*` — in-flight caps for direct fetches, FlareSolverr,
   Tika, and Firecrawl (defaults 8 / 2 / 2 / 2).
 
@@ -489,26 +479,6 @@ The server exchanges these for a short-lived application-only OAuth token and
 calls `oauth.reddit.com`; it never needs your Reddit password. Never commit
 `config.yaml`. Without credentials, `fetch_page` degrades to the archive →
 Brave excerpts → oEmbed chain described under [Agentic Web Search](#agentic-web-search).
-
-### Email
-
-`send_email(recipients, subject, body, cc=None, bcc=None, reply_to=None, attachments=None)`
-sends a plain-text email through the configured SMTP account. It is send-only:
-it cannot read, list, or delete mailbox contents. `recipients`, `cc`, and `bcc`
-are lists of email addresses; BCC recipients are included in the SMTP envelope
-but not written into message headers. Set `email.allowed_recipients` to a list of
-addresses and/or domains so a prompt-injected model cannot mail arbitrary people;
-when that list is set, To/Cc/Bcc/Reply-To outside it are rejected. Attachments
-are disabled unless `email.attachment_root` is set; paths must stay inside that
-directory (symlink escapes are rejected), and the result reports only the
-filename, not the resolved filesystem path. Counts are still capped by
-`email.max_attachments` and `email.max_attachment_bytes`.
-
-The result reports `status` (`sent` or `partial`), intended recipients by field,
-attempted recipients, accepted recipients, refused recipients with SMTP codes and
-server responses, invalid addresses, dropped addresses, and attachment metadata.
-SMTP authentication, sender, connection, or total-recipient-refusal failures
-raise tool errors instead of being returned as successful sends.
 
 ### Debug mode
 
@@ -621,9 +591,9 @@ replaces the file atomically. Compose uses the published server image; to test
 local source changes, build and run your own image as shown below.
 
 If you don't need `fetch_page`, delete the `flaresolverr` / `tika` services (and
-the `depends_on` block) from `docker-compose.yml`. The stock, Wolfram,
-geocoding, and email tools have no local-service dependencies, though they may
-need API keys, SMTP credentials, or internet access.
+the `depends_on` block) from `docker-compose.yml`. The stock, Wolfram, and
+geocoding tools have no local-service dependencies, though they may
+need API keys or internet access.
 
 ### Tika 4 document extraction
 

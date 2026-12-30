@@ -11,7 +11,6 @@ EXPECTED_TOOLS = {
     "get_company_data",
     "query_wolfram_alpha",
     "find_nearby_places",
-    "send_email",
 }
 TOOL_FLAG_ATTRS = {
     "search_web": "search_web_enabled",
@@ -19,9 +18,7 @@ TOOL_FLAG_ATTRS = {
     "get_company_data": "get_company_data_enabled",
     "query_wolfram_alpha": "query_wolfram_alpha_enabled",
     "find_nearby_places": "find_nearby_places_enabled",
-    "send_email": "send_email_enabled",
 }
-READ_ONLY_TOOLS = EXPECTED_TOOLS - {"send_email"}
 
 
 def _list_tools(server):
@@ -68,13 +65,8 @@ def test_tool_safety_annotations_match_effects(server):
         assert annotations is not None
         assert annotations.open_world_hint is True
         assert annotations.destructive_hint is False
-        if tool.name in READ_ONLY_TOOLS:
-            assert annotations.read_only_hint is True
-            assert annotations.idempotent_hint is True
-        else:
-            assert tool.name == "send_email"
-            assert annotations.read_only_hint is False
-            assert annotations.idempotent_hint is False
+        assert annotations.read_only_hint is True
+        assert annotations.idempotent_hint is True
 
 
 def test_tool_catalog_cache_hint_uses_server_settings(server):
@@ -310,16 +302,13 @@ def test_get_company_data_schema_has_section_params(server):
         assert param in props
 
 
-def test_stock_wolfram_email_descriptions_include_return_shape(server):
+def test_stock_wolfram_descriptions_include_return_shape(server):
     stock = _tool_by_name(server, "get_company_data").description
     assert "Returns JSON" in stock
     assert "resolved_from?" in stock
     wolfram = _tool_by_name(server, "query_wolfram_alpha").description
     assert "Returns JSON" in wolfram
     assert "assumptions?" in wolfram
-    email = _tool_by_name(server, "send_email").description
-    assert "Returns JSON" in email
-    assert "accepted_recipients" in email
 
 
 def test_tool_run_returns_matching_text_and_structured_content(
