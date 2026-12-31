@@ -160,39 +160,3 @@ PLACES_OUTPUT_SCHEMA = {
         "alternatives": {"type": "array", "items": {"type": "object"}},
     },
 }
-
-EMAIL_OUTPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "status": {"enum": ["sent", "partial"], "type": "string"},
-        "subject": {"type": "string"},
-        "recipients": {
-            "type": "object",
-            "properties": {
-                "to": {"type": "array", "items": {"type": "string"}},
-                "cc": {"type": "array", "items": {"type": "string"}},
-                "bcc": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["to", "cc", "bcc"],
-        },
-        "attempted_recipients": {"type": "array", "items": {"type": "string"}},
-        "accepted_recipients": {"type": "array", "items": {"type": "string"}},
-        "refused_recipients": {"type": "array", "items": {"type": "object"}},
-        "invalid_recipients": {"type": "array", "items": {"type": "object"}},
-        "dropped_recipients": {"type": "array", "items": {"type": "object"}},
-        "attachments": {"type": "array", "items": {"type": "object"}},
-        "dropped": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": [
-        "status",
-        "subject",
-        "recipients",
-        "attempted_recipients",
-        "accepted_recipients",
-        "refused_recipients",
-        "invalid_recipients",
-        "dropped_recipients",
-        "attachments",
-        "dropped",
-    ],
-}

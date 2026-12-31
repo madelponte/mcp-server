@@ -163,7 +163,6 @@ def tool_fns(server):
         "get_company_data",
         "query_wolfram_alpha",
         "find_nearby_places",
-        "send_email",
     ]
 
     def _json_text_adapter(tool):
